@@ -1,0 +1,1246 @@
+[
+  {
+    "id": "566321f1b22b404f",
+    "type": "tab",
+    "label": "① 状态引擎 CORE",
+    "disabled": false,
+    "info": "唯一状态机 fn-apply（3区12座 + 绑卡 + 二次刷卡防误触离座）、fn-boot 及渲染节点。"
+  },
+  {
+    "type": "comment",
+    "info": "",
+    "wires": [],
+    "id": "94b33941f7ba3825",
+    "z": "566321f1b22b404f",
+    "name": "启动初始化（Deploy 后自动执行一次）",
+    "x": 100,
+    "y": 40
+  },
+  {
+    "type": "inject",
+    "repeat": "",
+    "crontab": "",
+    "once": true,
+    "onceDelay": 0.3,
+    "topic": "",
+    "props": [
+      {
+        "p": "payload"
+      }
+    ],
+    "id": "f28ed1404f5e15ca",
+    "z": "566321f1b22b404f",
+    "name": "启动初始化",
+    "payload": "",
+    "payloadType": "date",
+    "x": 140,
+    "y": 100,
+    "wires": [
+      [
+        "a6928a450a17368a"
+      ]
+    ]
+  },
+  {
+    "type": "function",
+    "outputs": 1,
+    "timeout": 0,
+    "noerr": 0,
+    "initialize": "",
+    "finalize": "",
+    "libs": [],
+    "id": "a6928a450a17368a",
+    "z": "566321f1b22b404f",
+    "name": "fn-boot 初始化",
+    "func": "/**\n * 00-boot：服务端开机初始化（Node-RED 启动或点击 Deploy 时自动跑一次）\n *\n * 这个文件干 3 件事：\n * 1. 定好所有全局规则（暂离最长多久、查岗宽限多久、防抖多久、空位默认亮色）\n * 2. 登记小组的校园卡名单，并生成 3 个区 × 4 个座 = 12 个空白座位\n * 3. 把全部数据存进 global.seattap，并给每个座位发一条开机初始画面消息\n */\n\n// ==================== 1. 系统规则与固定参数 ====================\n\nconst CONFIG = {\n  awayDefaultMin: Number(env.get(\"SEATTAP_AWAY_DEFAULT_MIN\") || 15),\n  awayMaxMin: Number(env.get(\"SEATTAP_AWAY_MAX_MIN\") || 45),\n  verifyGraceSec: Number(env.get(\"SEATTAP_VERIFY_GRACE_SEC\") || 600),\n  releaseConfirmSec: Number(env.get(\"SEATTAP_RELEASE_CONFIRM_SEC\") || 8),\n  tapDebounceMs: Number(env.get(\"SEATTAP_TAP_DEBOUNCE_MS\") || 2500),\n  releaseConfirmDebounceMs: Number(env.get(\"SEATTAP_CONFIRM_DEBOUNCE_MS\") || 800),\n  debugEnabled: String(env.get(\"SEATTAP_DEBUG\") || \"true\").toLowerCase() !== \"false\",\n  defaultTheme: String(env.get(\"SEATTAP_THEME\") || \"light\").toLowerCase() === \"dark\" ? \"dark\" : \"light\",\n  liveSeats: [\"A-01\"], // 只有 A-01 是真机桌牌，其余 11 个是虚拟座位\n  stateColor: {\n    AVAILABLE: \"#22C55E\",\n    OCCUPIED: \"#3B82F6\",\n    AWAY: \"#F59E0B\",\n    VERIFY: \"#EF4444\"\n  },\n  confirmColor: \"#F59E0B\"\n};\n\nconst ZONES = [\n  { id: \"A\", name: \"Level 3 · Quiet Zone\" },\n  { id: \"B\", name: \"Level 3 · Group Zone\" },\n  { id: \"C\", name: \"Level 4 · Window Zone\" }\n];\nconst SEATS_PER_ZONE = 4;\n\n// 预置的校园卡白名单（包含演示卡和小组 6 张实体 NFC 卡）\nconst DEFAULT_CARDS = {\n  \"04A1B2C3\": { userId: \"u-04a1b2c3\", name: \"Jinshan\" },\n  \"04D4E5F6\": { userId: \"u-04d4e5f6\", name: \"Haoyang\" },\n  \"04A7B8C9\": { userId: \"u-04a7b8c9\", name: \"Xiaoxin\" },\n  \"04DADBDC\": { userId: \"u-04dadbdc\", name: \"Leyan\" },\n  \"04C1D2E3\": { userId: \"u-04c1d2e3\", name: \"Hanyu\" },\n  \"79ECD1E6\": { userId: \"u-79ecd1e6\", name: \"Jason\" },\n  \"F5DBD420\": { userId: \"u-f5dbd420\", name: \"Jason\" },\n  \"898DFFE6\": { userId: \"u-898dffe6\", name: \"Cooper\" },\n  \"FE2D739B\": { userId: \"u-fe2d739b\", name: \"Wu Hanyu\" },\n  \"21AA3A31\": { userId: \"u-21aa3a31\", name: \"Zhou Leyan\" },\n  \"21A9ED31\": { userId: \"u-21a9ed31\", name: \"Xu Haoyang\" }\n};\n\n// ==================== 2. 造空座位与公开数据过滤 ====================\n\nconst now = Date.now();\nconst oldStore = global.get(\"seattap\") || {};\nconst wantReset = Boolean(msg.payload && msg.payload.reset);\nconst keepOldData = Boolean(oldStore.seats) && !wantReset;\n\n// 创建一个全新的空闲座位对象\nfunction createBlankSeat(seatId, zone) {\n  return {\n    seatId,\n    zone,\n    isLive: CONFIG.liveSeats.includes(seatId),\n    state: \"AVAILABLE\",\n    owner: null,\n    since: now,\n    updatedAt: now,\n    awayDeadline: null,\n    awayReason: null,\n    verifyDeadline: null,\n    releaseConfirmUntil: null,\n    lastTapAt: 0,\n    lastTapUid: \"\",\n    lastSeenAt: 0,\n    version: 0,\n    claimedCount: 0,\n    releasedCount: 0\n  };\n}\n\n// 过滤掉真实卡号 uid，只留可以公开给 App 和桌牌看的字段（保护隐私）\nfunction toPublicSeat(seat) {\n  let publicOwner = null;\n  if (seat.owner) {\n    publicOwner = {\n      userId: seat.owner.userId,\n      name: seat.owner.name,\n      since: seat.owner.since\n    };\n  }\n\n  return {\n    seatId: seat.seatId,\n    zone: seat.zone,\n    isLive: Boolean(seat.isLive),\n    state: seat.state,\n    owner: publicOwner,\n    since: seat.since,\n    updatedAt: seat.updatedAt,\n    awayDeadline: seat.awayDeadline,\n    awayReason: seat.awayReason || null,\n    verifyDeadline: seat.verifyDeadline,\n    releaseConfirmUntil: seat.releaseConfirmUntil || null,\n    lastSeenAt: seat.lastSeenAt,\n    version: seat.version\n  };\n}\n\n// ==================== 3. 写入全局仓库并推送初始状态 ====================\n\nconst seats = keepOldData ? oldStore.seats : {};\nfor (const zone of ZONES) {\n  for (let i = 1; i <= SEATS_PER_ZONE; i++) {\n    const num = String(i).padStart(2, \"0\");\n    const seatId = `${zone.id}-${num}`;\n    if (!seats[seatId]) {\n      seats[seatId] = createBlankSeat(seatId, zone.id);\n    } else {\n      seats[seatId].isLive = CONFIG.liveSeats.includes(seatId);\n    }\n  }\n}\n\nconst cards = keepOldData && oldStore.cards\n  ? oldStore.cards\n  : JSON.parse(JSON.stringify(DEFAULT_CARDS));\n\nconst store = {\n  config: CONFIG,\n  zones: ZONES,\n  cards,\n  seats,\n  recent: keepOldData && Array.isArray(oldStore.recent) ? oldStore.recent : [],\n  nextRecentId: keepOldData && Number.isFinite(oldStore.nextRecentId) ? oldStore.nextRecentId : 1,\n  lastDisplayPushAt: keepOldData ? (oldStore.lastDisplayPushAt || 0) : 0,\n  stats: keepOldData && oldStore.stats ? oldStore.stats : {\n    startedAt: now,\n    taps: 0,\n    claims: 0,\n    releases: 0,\n    timeouts: 0\n  }\n};\nglobal.set(\"seattap\", store);\n\n// 给 12 个座位各发一条初始显示事件，让桌牌开机立刻有画面\nconst events = [];\nfor (const seat of Object.values(seats)) {\n  events.push({\n    payload: {\n      kind: \"DISPLAY\",\n      seat: toPublicSeat(seat),\n      ts: now\n    }\n  });\n}\n\nnode.status({\n  fill: \"green\",\n  shape: \"dot\",\n  text: `${Object.keys(seats).length} seats ready`\n});\n\nreturn [events];\n",
+    "x": 420,
+    "y": 100,
+    "wires": [
+      [
+        "7165356bdc14da8b"
+      ]
+    ]
+  },
+  {
+    "type": "comment",
+    "info": "",
+    "wires": [],
+    "id": "59e15f3793896ba9",
+    "z": "566321f1b22b404f",
+    "name": "每秒定时 + HTTP/MQTT 动作 → fn-apply 状态机",
+    "x": 100,
+    "y": 180
+  },
+  {
+    "type": "inject",
+    "repeat": "1",
+    "crontab": "",
+    "once": false,
+    "onceDelay": 0.1,
+    "topic": "",
+    "props": [
+      {
+        "p": "action",
+        "pt": "msg",
+        "v": "{\"type\":\"TICK\"}",
+        "vt": "json"
+      }
+    ],
+    "id": "9ac31f2923eb8cf1",
+    "z": "566321f1b22b404f",
+    "name": "每秒 tick",
+    "x": 140,
+    "y": 240,
+    "wires": [
+      [
+        "826ad4bb1ccca488"
+      ]
+    ]
+  },
+  {
+    "type": "inject",
+    "repeat": "",
+    "crontab": "",
+    "once": false,
+    "onceDelay": 0.1,
+    "topic": "",
+    "props": [
+      {
+        "p": "action",
+        "pt": "msg",
+        "v": "{\"type\":\"RESET\"}",
+        "vt": "json"
+      }
+    ],
+    "id": "018104b8e2f3faba",
+    "z": "566321f1b22b404f",
+    "name": "重置全部工位",
+    "x": 140,
+    "y": 310,
+    "wires": [
+      [
+        "826ad4bb1ccca488"
+      ]
+    ]
+  },
+  {
+    "type": "link in",
+    "links": [
+      "1a1c5b3c1c646ac3",
+      "f90887cf64bce2fe"
+    ],
+    "id": "7388864d97915f70",
+    "z": "566321f1b22b404f",
+    "name": "← 接收 HTTP / MQTT 动作",
+    "x": 160,
+    "y": 380,
+    "wires": [
+      [
+        "826ad4bb1ccca488"
+      ]
+    ]
+  },
+  {
+    "type": "function",
+    "outputs": 2,
+    "timeout": 0,
+    "noerr": 0,
+    "initialize": "",
+    "finalize": "",
+    "libs": [],
+    "id": "826ad4bb1ccca488",
+    "z": "566321f1b22b404f",
+    "name": "fn-apply 状态机",
+    "func": "/**\n * 01-apply：全系统唯一的状态大脑（只有这个文件能改座位和卡片数据）\n *\n * 所有动作都汇到这里统一处理：\n * - 硬件刷卡（TAP）、定时查超时（TICK）、设备心跳（HEARTBEAT）\n * - App 设暂离（AWAY）、发起查岗（VERIFY）、退座（RELEASE）、绑卡（CARD_BIND）、设个人主题（SET_THEME）、清场（RESET）\n *\n * 两个出口：\n * - 出口 1：如果是手机 HTTP 请求来的，回一个 JSON 结果\n * - 出口 2：把状态变化发给 02-render-desk（通知桌牌）和 03-render-ws（通知手机）\n */\n\nconst store = global.get(\"seattap\");\nif (!store) {\n  node.error(\"global.seattap 不存在，请先点击 Deploy 让 fn-boot 完成初始化\");\n  return null;\n}\n\nconst config = store.config;\nconst seats = store.seats;\nconst now = Date.now();\nconst action = msg.action || {};\n\nlet httpResponse = null;\nconst events = [];\n\n// ==================== 1. 通用小工具（洗卡号 / 找人 / 回包 / 记日志） ====================\n\nfunction cleanCardUid(rawUid) {\n  return String(rawUid || \"\").toUpperCase().replace(/[^0-9A-F]/g, \"\");\n}\n\nfunction isValidCardUid(uid) {\n  return /^(?:[0-9A-F]{8}|[0-9A-F]{14}|[0-9A-F]{20})$/.test(uid);\n}\n\n// 统一校验“带了卡号且已登记”，省得暂离/退座/改主题三个地方重复写\nfunction requireBoundCard(rawUid, missingMsg) {\n  const uid = cleanCardUid(rawUid);\n  if (!uid) {\n    sendError(401, \"CARD_REQUIRED\", missingMsg || \"请先绑定校园卡（需提供 X-Card-UID）\");\n    return null;\n  }\n  const user = store.cards[uid];\n  if (!user) {\n    sendError(401, \"UNKNOWN_CARD\", \"未绑定的校园卡，请先在 App 绑定卡号\");\n    return null;\n  }\n  return { uid, user };\n}\n\n// 过滤掉真实卡号，只吐出能公开给 App / 桌牌看的座位信息\nfunction toPublicSeat(seat) {\n  let publicOwner = null;\n  if (seat.owner) {\n    publicOwner = {\n      userId: seat.owner.userId,\n      name: seat.owner.name,\n      since: seat.owner.since\n    };\n  }\n\n  return {\n    seatId: seat.seatId,\n    zone: seat.zone,\n    isLive: Boolean(seat.isLive),\n    state: seat.state,\n    owner: publicOwner,\n    since: seat.since,\n    updatedAt: seat.updatedAt,\n    awayDeadline: seat.awayDeadline,\n    awayReason: seat.awayReason || null,\n    verifyDeadline: seat.verifyDeadline,\n    releaseConfirmUntil: seat.releaseConfirmUntil || null,\n    lastSeenAt: seat.lastSeenAt,\n    version: seat.version\n  };\n}\n\nfunction countAllStates() {\n  const counts = { total: 0, free: 0, occupied: 0, away: 0, verify: 0 };\n  for (const s of Object.values(seats)) {\n    counts.total += 1;\n    if (s.state === \"AVAILABLE\") counts.free += 1;\n    else if (s.state === \"OCCUPIED\") counts.occupied += 1;\n    else if (s.state === \"AWAY\") counts.away += 1;\n    else if (s.state === \"VERIFY\") counts.verify += 1;\n  }\n  return counts;\n}\n\nfunction findSeatByUid(uid) {\n  for (const s of Object.values(seats)) {\n    if (s.owner && s.owner.uid === uid) return s;\n  }\n  return null;\n}\n\nfunction isSeatOwner(seat, uid) {\n  return Boolean(uid && seat.owner && seat.owner.uid === uid);\n}\n\nfunction sendOk(data, statusCode = 200) {\n  if (!msg.res) return;\n  msg.statusCode = statusCode;\n  msg.headers = { \"content-type\": \"application/json; charset=utf-8\" };\n  msg.payload = { ok: true, data, error: null, ts: now };\n  httpResponse = msg;\n}\n\nfunction sendError(statusCode, code, message) {\n  if (!msg.res) return;\n  msg.statusCode = statusCode;\n  msg.headers = { \"content-type\": \"application/json; charset=utf-8\" };\n  msg.payload = { ok: false, data: null, error: { code, message }, ts: now };\n  httpResponse = msg;\n}\n\n// 座位正式变状态时：版本号 +1，记进最近 20 条动态，并广播给桌牌和 App\nfunction recordChange(seat, fromState, toState, reason, actorOwnerName) {\n  seat.version += 1;\n  seat.updatedAt = now;\n  const snapshot = toPublicSeat(seat);\n  let recentItem = null;\n\n  if (reason !== \"RESET\") {\n    if (!Array.isArray(store.recent)) store.recent = [];\n    if (!Number.isFinite(store.nextRecentId)) store.nextRecentId = 1;\n    const ownerName = actorOwnerName !== undefined\n      ? actorOwnerName\n      : (snapshot.owner ? snapshot.owner.name : null);\n\n    recentItem = {\n      id: store.nextRecentId++,\n      seatId: snapshot.seatId,\n      from: fromState,\n      to: toState,\n      reason,\n      owner: ownerName,\n      awayReason: snapshot.awayReason,\n      ts: now\n    };\n    store.recent.unshift(recentItem);\n    if (store.recent.length > 20) store.recent.length = 20;\n  }\n\n  events.push({\n    payload: {\n      kind: \"CHANGE\",\n      seat: snapshot,\n      counts: countAllStates(),\n      recentItem,\n      from: fromState,\n      to: toState,\n      reason,\n      ts: now\n    }\n  });\n}\n\n// 8 秒“再刷一次离开”确认窗开启或超时结束时：推新画面但不记进历史记录\nfunction emitConfirmState(seat, kind) {\n  seat.version += 1;\n  seat.updatedAt = now;\n  events.push({\n    payload: {\n      kind,\n      seat: toPublicSeat(seat),\n      counts: countAllStates(),\n      recentItem: null,\n      from: \"OCCUPIED\",\n      to: \"OCCUPIED\",\n      reason: kind,\n      ts: now\n    }\n  });\n}\n\n// 操作被拒（比如陌生卡、抢别人座位）：发一条闪红事件给桌牌，并回 HTTP 错误码\nfunction rejectAction(seat, code, message) {\n  if (seat) {\n    events.push({\n      payload: { kind: \"REJECT\", seat: toPublicSeat(seat), code, message, ts: now }\n    });\n  }\n\n  let statusCode = 409;\n  if (code === \"SEAT_NOT_FOUND\") statusCode = 404;\n  else if (code === \"NOT_OWNER\") statusCode = 403;\n  else if (code === \"CARD_REQUIRED\" || code === \"UNKNOWN_CARD\") statusCode = 401;\n  else if (code === \"INVALID_ARGUMENT\" || code === \"UNKNOWN_ACTION\") statusCode = 400;\n  sendError(statusCode, code, message);\n}\n\n// ==================== 2. 座位状态切换与超时自动结算 ====================\n\nfunction resetToAvailable(seat) {\n  seat.state = \"AVAILABLE\";\n  seat.owner = null;\n  seat.awayDeadline = null;\n  seat.awayReason = null;\n  seat.verifyDeadline = null;\n  seat.releaseConfirmUntil = null;\n  seat.since = now;\n}\n\nfunction startVerify(seat) {\n  seat.state = \"VERIFY\";\n  seat.awayDeadline = null;\n  seat.awayReason = null;\n  seat.releaseConfirmUntil = null;\n  seat.verifyDeadline = now + config.verifyGraceSec * 1000;\n  seat.since = now;\n}\n\n// 检查一个座位的三个倒计时有没有到期（8 秒确认到期 / 暂离到期转查岗 / 查岗到期自动腾座）\nfunction settleSeatTimers(seat) {\n  if (seat.state === \"OCCUPIED\" && seat.releaseConfirmUntil && now >= seat.releaseConfirmUntil) {\n    seat.releaseConfirmUntil = null;\n    emitConfirmState(seat, \"CONFIRM_EXPIRED\");\n  }\n\n  if (seat.state === \"AWAY\" && seat.awayDeadline && now >= seat.awayDeadline) {\n    const ownerName = seat.owner ? seat.owner.name : null;\n    startVerify(seat);\n    store.stats.timeouts += 1;\n    recordChange(seat, \"AWAY\", \"VERIFY\", \"AWAY_TIMEOUT\", ownerName);\n  }\n\n  if (seat.state === \"VERIFY\" && seat.verifyDeadline && now >= seat.verifyDeadline) {\n    const ownerName = seat.owner ? seat.owner.name : null;\n    resetToAvailable(seat);\n    store.stats.releases += 1;\n    recordChange(seat, \"VERIFY\", \"AVAILABLE\", \"VERIFY_TIMEOUT\", ownerName);\n  }\n}\n\n// 每秒定时跑一次：检查 12 个座位是否超时，顺便每 10 秒给倒计时中的桌牌校一次时\nfunction handleTick() {\n  for (const seat of Object.values(seats)) {\n    settleSeatTimers(seat);\n  }\n\n  if (now - (store.lastDisplayPushAt || 0) >= 10000) {\n    store.lastDisplayPushAt = now;\n    for (const seat of Object.values(seats)) {\n      if (seat.state === \"AWAY\" || seat.state === \"VERIFY\") {\n        events.push({ payload: { kind: \"DISPLAY\", seat: toPublicSeat(seat), ts: now } });\n      }\n    }\n  }\n}\n\n// ==================== 3. 核心业务处理（刷卡 / 暂离 / 查岗 / 释放） ====================\n\nfunction handleTap() {\n  const seat = seats[action.seatId];\n  if (!seat) {\n    rejectAction(null, \"SEAT_NOT_FOUND\", `工位不存在：${action.seatId}`);\n    return;\n  }\n\n  settleSeatTimers(seat);\n\n  const uid = cleanCardUid(action.uid);\n  if (!isValidCardUid(uid)) {\n    rejectAction(seat, \"INVALID_ARGUMENT\", \"卡号必须为 8/14/20 位十六进制字符\");\n    return;\n  }\n\n  const cardUser = store.cards[uid];\n  if (!cardUser) {\n    seat.lastSeenAt = now;\n    rejectAction(seat, \"UNKNOWN_CARD\", \"未绑定的校园卡，请先在 App 绑定卡号\");\n    return;\n  }\n\n  // 情况 A：空位刷卡 -> 检查一人只能占一座 -> 占座成功\n  if (seat.state === \"AVAILABLE\") {\n    if (seat.lastTapUid === uid && seat.lastTapAt && now - seat.lastTapAt < config.tapDebounceMs) {\n      seat.lastSeenAt = now;\n      sendOk({ seat: toPublicSeat(seat), result: \"DEBOUNCED\", serverTime: now });\n      return;\n    }\n\n    const existingSeat = findSeatByUid(uid);\n    if (existingSeat && existingSeat.seatId !== seat.seatId) {\n      seat.lastSeenAt = now;\n      rejectAction(\n        seat,\n        \"USER_ALREADY_SEATED\",\n        `${cardUser.name} 已占用工位 ${existingSeat.seatId}，每人同时只能占 1 个座位`\n      );\n      return;\n    }\n\n    seat.lastTapAt = now;\n    seat.lastTapUid = uid;\n    seat.lastSeenAt = now;\n    store.stats.taps += 1;\n\n    seat.state = \"OCCUPIED\";\n    seat.owner = { uid, userId: cardUser.userId, name: cardUser.name, since: now };\n    seat.releaseConfirmUntil = null;\n    seat.since = now;\n    seat.claimedCount += 1;\n    store.stats.claims += 1;\n    recordChange(seat, \"AVAILABLE\", \"OCCUPIED\", \"CLAIMED\", cardUser.name);\n    sendOk({ seat: toPublicSeat(seat), result: \"CLAIMED\", serverTime: now });\n    return;\n  }\n\n  // 情况 B：在座刷卡 -> 别人刷直接拒；本人第 1 刷进 8 秒确认，第 2 刷正式离开\n  if (seat.state === \"OCCUPIED\") {\n    if (!isSeatOwner(seat, uid)) {\n      seat.lastSeenAt = now;\n      const ownerName = seat.owner ? seat.owner.name : \"他人\";\n      rejectAction(seat, \"SEAT_OCCUPIED\", `该座位已被 ${ownerName} 占用`);\n      return;\n    }\n\n    const inConfirmWindow = Boolean(seat.releaseConfirmUntil && now < seat.releaseConfirmUntil);\n    if (inConfirmWindow) {\n      if (seat.lastTapUid === uid && seat.lastTapAt && now - seat.lastTapAt < config.releaseConfirmDebounceMs) {\n        seat.lastSeenAt = now;\n        sendOk({ seat: toPublicSeat(seat), result: \"DEBOUNCED\", serverTime: now });\n        return;\n      }\n\n      const prevOwnerName = seat.owner.name;\n      seat.lastTapAt = now;\n      seat.lastTapUid = uid;\n      seat.lastSeenAt = now;\n      store.stats.taps += 1;\n      resetToAvailable(seat);\n      seat.releasedCount += 1;\n      store.stats.releases += 1;\n      recordChange(seat, \"OCCUPIED\", \"AVAILABLE\", \"TAP_RELEASED\", prevOwnerName);\n      sendOk({ seat: toPublicSeat(seat), result: \"TAP_RELEASED\", serverTime: now });\n      return;\n    }\n\n    // 刚坐下 2.5 秒内防误触\n    if (seat.lastTapUid === uid && seat.lastTapAt && now - seat.lastTapAt < config.tapDebounceMs) {\n      seat.lastSeenAt = now;\n      sendOk({ seat: toPublicSeat(seat), result: \"DEBOUNCED\", serverTime: now });\n      return;\n    }\n\n    seat.lastTapAt = now;\n    seat.lastTapUid = uid;\n    seat.lastSeenAt = now;\n    store.stats.taps += 1;\n    seat.releaseConfirmUntil = now + config.releaseConfirmSec * 1000;\n    emitConfirmState(seat, \"CONFIRM\");\n    sendOk({ seat: toPublicSeat(seat), result: \"CONFIRM_PENDING\", serverTime: now });\n    return;\n  }\n\n  // 情况 C：暂离中刷卡 -> 本人回来继续学习\n  if (seat.state === \"AWAY\") {\n    if (!isSeatOwner(seat, uid)) {\n      seat.lastSeenAt = now;\n      rejectAction(seat, \"NOT_OWNER\", \"该座位处于暂离状态，只有本人刷卡才能返回\");\n      return;\n    }\n\n    seat.lastTapAt = now;\n    seat.lastTapUid = uid;\n    seat.lastSeenAt = now;\n    store.stats.taps += 1;\n    seat.state = \"OCCUPIED\";\n    seat.awayDeadline = null;\n    seat.awayReason = null;\n    seat.releaseConfirmUntil = null;\n    seat.since = now;\n    recordChange(seat, \"AWAY\", \"OCCUPIED\", \"RETURNED\", seat.owner.name);\n    sendOk({ seat: toPublicSeat(seat), result: \"RETURNED\", serverTime: now });\n    return;\n  }\n\n  // 情况 D：被查岗时刷卡 -> 本人保住座位\n  if (seat.state === \"VERIFY\") {\n    if (!isSeatOwner(seat, uid)) {\n      seat.lastSeenAt = now;\n      rejectAction(seat, \"NOT_OWNER\", \"该座位待核验中，只有本人刷卡才有效\");\n      return;\n    }\n\n    seat.lastTapAt = now;\n    seat.lastTapUid = uid;\n    seat.lastSeenAt = now;\n    store.stats.taps += 1;\n    seat.state = \"OCCUPIED\";\n    seat.verifyDeadline = null;\n    seat.releaseConfirmUntil = null;\n    seat.since = now;\n    recordChange(seat, \"VERIFY\", \"OCCUPIED\", \"VERIFIED\", seat.owner.name);\n    sendOk({ seat: toPublicSeat(seat), result: \"VERIFIED\", serverTime: now });\n  }\n}\n\nfunction handleAway() {\n  const seat = seats[action.seatId];\n  if (!seat) {\n    sendError(404, \"SEAT_NOT_FOUND\", `工位不存在：${action.seatId}`);\n    return;\n  }\n\n  settleSeatTimers(seat);\n\n  const bound = requireBoundCard(action.uid);\n  if (!bound) return;\n\n  if (seat.state !== \"OCCUPIED\" && seat.state !== \"AWAY\") {\n    rejectAction(seat, \"INVALID_STATE\", `当前状态 ${seat.state} 不能设置暂离`);\n    return;\n  }\n  if (!isSeatOwner(seat, bound.uid)) {\n    rejectAction(seat, \"NOT_OWNER\", \"不是你的座位，无法设置暂离\");\n    return;\n  }\n\n  let minutes = config.awayDefaultMin;\n  if (action.minutes !== undefined && action.minutes !== null && action.minutes !== \"\") {\n    const parsed = Number(action.minutes);\n    if (!Number.isInteger(parsed) || parsed < 1 || parsed > config.awayMaxMin) {\n      sendError(400, \"INVALID_ARGUMENT\", `暂离分钟数必须为 1–${config.awayMaxMin} 的整数`);\n      return;\n    }\n    minutes = parsed;\n  }\n\n  const prevState = seat.state;\n  seat.state = \"AWAY\";\n  seat.awayDeadline = now + minutes * 60 * 1000;\n  seat.releaseConfirmUntil = null;\n  seat.since = now;\n\n  if (action.reason !== undefined) {\n    const cleanReason = String(action.reason === null ? \"\" : action.reason).trim().slice(0, 24);\n    seat.awayReason = cleanReason || null;\n  }\n\n  recordChange(seat, prevState, \"AWAY\", \"AWAY_SET\", seat.owner.name);\n  sendOk({ seat: toPublicSeat(seat), deadline: seat.awayDeadline, minutes, serverTime: now });\n}\n\nfunction handleVerify() {\n  const seat = seats[action.seatId];\n  if (!seat) {\n    sendError(404, \"SEAT_NOT_FOUND\", `工位不存在：${action.seatId}`);\n    return;\n  }\n\n  settleSeatTimers(seat);\n\n  if (seat.state !== \"OCCUPIED\") {\n    rejectAction(seat, \"INVALID_STATE\", `当前状态 ${seat.state} 不能发起核验`);\n    return;\n  }\n\n  const ownerName = seat.owner ? seat.owner.name : null;\n  startVerify(seat);\n  recordChange(seat, \"OCCUPIED\", \"VERIFY\", \"CHECK_REQUESTED\", ownerName);\n  sendOk({ seat: toPublicSeat(seat), deadline: seat.verifyDeadline, serverTime: now });\n}\n\nfunction handleRelease() {\n  const seat = seats[action.seatId];\n  if (!seat) {\n    sendError(404, \"SEAT_NOT_FOUND\", `工位不存在：${action.seatId}`);\n    return;\n  }\n\n  settleSeatTimers(seat);\n\n  if (seat.state === \"AVAILABLE\") {\n    sendOk({ seat: toPublicSeat(seat), serverTime: now });\n    return;\n  }\n\n  const bound = requireBoundCard(action.uid);\n  if (!bound) return;\n\n  if (!isSeatOwner(seat, bound.uid)) {\n    rejectAction(seat, \"NOT_OWNER\", \"不是你的座位，无法释放\");\n    return;\n  }\n\n  const prevState = seat.state;\n  const prevOwnerName = seat.owner.name;\n  resetToAvailable(seat);\n  seat.releasedCount += 1;\n  store.stats.releases += 1;\n  recordChange(seat, prevState, \"AVAILABLE\", \"RELEASED\", prevOwnerName);\n  sendOk({ seat: toPublicSeat(seat), serverTime: now });\n}\n\n// ==================== 4. 绑卡 / 个人主题 / 心跳 / 一键清场 ====================\n\nfunction handleCardBind() {\n  const uid = cleanCardUid(action.uid);\n  if (!isValidCardUid(uid)) {\n    sendError(400, \"INVALID_ARGUMENT\", \"卡号必须为 8/14/20 位十六进制字符\");\n    return;\n  }\n\n  const rawName = action.name === undefined || action.name === null\n    ? \"\"\n    : String(action.name).trim().slice(0, 24);\n\n  let cardUser = store.cards[uid];\n  if (cardUser) {\n    if (rawName) {\n      cardUser.name = rawName;\n      const owned = findSeatByUid(uid);\n      if (owned && owned.owner) {\n        owned.owner.name = rawName;\n        owned.version += 1;\n        owned.updatedAt = now;\n        events.push({ payload: { kind: \"DISPLAY\", seat: toPublicSeat(owned), ts: now } });\n      }\n    }\n  } else {\n    if (!rawName) {\n      sendError(400, \"INVALID_ARGUMENT\", \"新校园卡首次绑定必须提供姓名\");\n      return;\n    }\n    cardUser = { userId: `u-${uid.toLowerCase()}`, name: rawName, theme: \"dark\" };\n    store.cards[uid] = cardUser;\n  }\n\n  const ownedSeat = findSeatByUid(uid);\n  if (ownedSeat) settleSeatTimers(ownedSeat);\n  const currentSeat = findSeatByUid(uid);\n\n  sendOk({\n    user: {\n      userId: cardUser.userId,\n      name: cardUser.name,\n      cardLast4: uid.slice(-4),\n      theme: cardUser.theme === \"light\" ? \"light\" : \"dark\"\n    },\n    seat: currentSeat ? toPublicSeat(currentSeat) : null,\n    serverTime: now\n  });\n}\n\n// 记住当前用户的深浅皮肤偏好；如果本人正占着实体桌牌，顺便把那块桌牌一起变色\nfunction handleSetTheme() {\n  const next = String(action.theme || \"\").trim().toLowerCase();\n  if (next !== \"dark\" && next !== \"light\") {\n    sendError(400, \"INVALID_ARGUMENT\", \"theme 必须为 dark 或 light\");\n    return;\n  }\n\n  const bound = requireBoundCard(action.uid, \"请先绑定校园卡再设置个人主题\");\n  if (!bound) return;\n\n  bound.user.theme = next;\n  const ownedSeat = findSeatByUid(bound.uid);\n  if (ownedSeat && ownedSeat.isLive) {\n    settleSeatTimers(ownedSeat);\n    events.push({ payload: { kind: \"DISPLAY\", seat: toPublicSeat(ownedSeat), ts: now } });\n  }\n\n  sendOk({\n    userId: bound.user.userId,\n    theme: bound.user.theme,\n    seatId: ownedSeat ? ownedSeat.seatId : null,\n    serverTime: now\n  });\n}\n\nfunction handleHeartbeat() {\n  const seat = seats[action.seatId];\n  if (seat) {\n    seat.lastSeenAt = now;\n    if (action.boot) {\n      settleSeatTimers(seat);\n      events.push({ payload: { kind: \"DISPLAY\", seat: toPublicSeat(seat), ts: now } });\n    }\n  }\n}\n\nfunction handleReset() {\n  store.recent = [];\n  for (const seat of Object.values(seats)) {\n    const prevState = seat.state;\n    resetToAvailable(seat);\n    seat.lastTapAt = 0;\n    seat.lastTapUid = \"\";\n    recordChange(seat, prevState, \"AVAILABLE\", \"RESET\", null);\n  }\n  sendOk({ reset: true, count: Object.keys(seats).length, serverTime: now });\n}\n\n// ==================== 5. 按动作类型分发执行 ====================\n\nswitch (action.type) {\n  case \"TICK\":      handleTick(); break;\n  case \"TAP\":       handleTap(); break;\n  case \"AWAY\":      handleAway(); break;\n  case \"VERIFY\":    handleVerify(); break;\n  case \"RELEASE\":   handleRelease(); break;\n  case \"CARD_BIND\": handleCardBind(); break;\n  case \"SET_THEME\": handleSetTheme(); break;\n  case \"HEARTBEAT\": handleHeartbeat(); break;\n  case \"RESET\":     handleReset(); break;\n  default:\n    sendError(400, \"UNKNOWN_ACTION\", `不支持的动作：${String(action.type)}`);\n}\n\nif (events.length > 0) {\n  node.status({ fill: \"blue\", shape: \"dot\", text: `${action.type} → ${events.length} event(s)` });\n}\n\nreturn [httpResponse, events];\n",
+    "x": 440,
+    "y": 300,
+    "wires": [
+      [
+        "7e479276688dcf93"
+      ],
+      [
+        "7165356bdc14da8b",
+        "a36967eb1142c406"
+      ]
+    ]
+  },
+  {
+    "type": "link out",
+    "mode": "link",
+    "links": [
+      "3365708fbbf63287"
+    ],
+    "wires": [],
+    "id": "7e479276688dcf93",
+    "z": "566321f1b22b404f",
+    "name": "→ 送往 HTTP 响应",
+    "x": 740,
+    "y": 210
+  },
+  {
+    "type": "comment",
+    "info": "",
+    "wires": [],
+    "id": "26da031498342802",
+    "z": "566321f1b22b404f",
+    "name": "状态事件 → 桌面 MQTT / App WebSocket",
+    "x": 700,
+    "y": 140
+  },
+  {
+    "type": "function",
+    "outputs": 2,
+    "timeout": 0,
+    "noerr": 0,
+    "initialize": "",
+    "finalize": "",
+    "libs": [],
+    "id": "7165356bdc14da8b",
+    "z": "566321f1b22b404f",
+    "name": "fn-render-desk 生成显示消息",
+    "func": "/**\n * 02-render-desk：把状态变化翻译成发给桌牌和区域统计的 MQTT 消息\n *\n * 出口 1：发给单个桌牌屏幕（seattap/desk/<seatId>/state）\n * 出口 2：发给对应分区的空闲人数统计（seattap/zone/<zone>/summary）\n */\n\nconst event = msg.payload;\nif (!event || !event.seat) return null;\n\nconst store = global.get(\"seattap\");\nif (!store) return null;\n\nconst seat = event.seat;\nconst now = Date.now();\nconst isReject = event.kind === \"REJECT\";\nconst isConfirmRelease = Boolean(\n  seat.state === \"OCCUPIED\"\n  && seat.releaseConfirmUntil\n  && seat.releaseConfirmUntil > now\n);\n\n// ==================== 1. 时间格式化与文字拼装小工具 ====================\n\nfunction formatMmss(totalSec) {\n  const safeSec = Math.max(0, Math.floor(totalSec));\n  const minutes = Math.floor(safeSec / 60);\n  const seconds = safeSec % 60;\n  return `${String(minutes).padStart(2, \"0\")}:${String(seconds).padStart(2, \"0\")}`;\n}\n\nfunction countZoneStates(zone) {\n  const counts = { total: 0, free: 0, occupied: 0, away: 0, verify: 0 };\n  for (const item of Object.values(store.seats)) {\n    if (item.zone !== zone) continue;\n    counts.total += 1;\n    if (item.state === \"AVAILABLE\") counts.free += 1;\n    else if (item.state === \"OCCUPIED\") counts.occupied += 1;\n    else if (item.state === \"AWAY\") counts.away += 1;\n    else if (item.state === \"VERIFY\") counts.verify += 1;\n  }\n  return counts;\n}\n\nfunction buildScreenText(seatData, remainingSec, confirmRelease) {\n  if (confirmRelease) {\n    return { line1: \"TAP AGAIN\", line2: `TO LEAVE ${formatMmss(remainingSec)}` };\n  }\n  if (seatData.state === \"OCCUPIED\") {\n    return { line1: seatData.owner ? seatData.owner.name : \"IN USE\", line2: \"IN USE\" };\n  }\n  if (seatData.state === \"AWAY\") {\n    return { line1: \"AWAY\", line2: formatMmss(remainingSec) };\n  }\n  if (seatData.state === \"VERIFY\") {\n    return { line1: \"VERIFY\", line2: `TAP CARD ${formatMmss(remainingSec)}` };\n  }\n  return { line1: \"FREE\", line2: \"TAP TO CLAIM\" };\n}\n\n// ==================== 2. 算出倒计时、已坐时长和当前主题 ====================\n\nlet deadline = null;\nlet totalSec = 0;\nif (isConfirmRelease) {\n  deadline = seat.releaseConfirmUntil;\n  totalSec = store.config.releaseConfirmSec || 8;\n} else if (seat.state === \"AWAY\") {\n  deadline = seat.awayDeadline;\n  totalSec = seat.awayDeadline && seat.since\n    ? Math.max(1, Math.round((seat.awayDeadline - seat.since) / 1000))\n    : (store.config.awayDefaultMin || 15) * 60;\n} else if (seat.state === \"VERIFY\") {\n  deadline = seat.verifyDeadline;\n  totalSec = seat.verifyDeadline && seat.since\n    ? Math.max(1, Math.round((seat.verifyDeadline - seat.since) / 1000))\n    : (store.config.verifyGraceSec || 600);\n}\n\nconst remainingSec = deadline ? Math.max(0, Math.ceil((deadline - now) / 1000)) : 0;\nconst elapsedSec = seat.owner && seat.owner.since\n  ? Math.max(0, Math.floor((now - seat.owner.since) / 1000))\n  : 0;\nconst color = isConfirmRelease\n  ? (store.config.confirmColor || \"#F59E0B\")\n  : store.config.stateColor[seat.state];\nconst text = buildScreenText(seat, remainingSec, isConfirmRelease);\n\n// 空位固定 Warm Porcelain Light 亮色；有座主时自动跟座主绑定的个人深浅主题\nconst ownerCard = seat.owner && seat.owner.userId\n  ? Object.values(store.cards || {}).find((c) => c.userId === seat.owner.userId)\n  : null;\nconst deskTheme = ownerCard\n  ? (ownerCard.theme === \"light\" ? \"light\" : \"dark\")\n  : (store.config.defaultTheme || \"light\");\n\n// ==================== 3. 打包发给桌牌和区域汇总 ====================\n\n// 拒刷闪红和 8 秒确认提示不长期保留（retain=false），避免桌牌重启后看到过期弹窗\nconst shouldRetain = !isReject && !isConfirmRelease;\n\nconst deskMsg = {\n  topic: `seattap/desk/${seat.seatId}/state`,\n  retain: shouldRetain,\n  payload: {\n    seatId: seat.seatId,\n    zone: seat.zone,\n    state: seat.state,\n    theme: deskTheme,\n    color,\n    line1: text.line1,\n    line2: text.line2,\n    owner: seat.owner ? seat.owner.name : null,\n    awayReason: seat.awayReason || null,\n    confirmRelease: isConfirmRelease,\n    remainingSec,\n    totalSec,\n    elapsedSec,\n    deadline,\n    version: seat.version,\n    ts: now,\n    flash: isReject ? \"#EF4444\" : null\n  }\n};\n\nif (isReject || isConfirmRelease || event.kind === \"CONFIRM_EXPIRED\") {\n  return [deskMsg, null];\n}\n\nconst summary = countZoneStates(seat.zone);\nconst zoneMsg = {\n  topic: `seattap/zone/${seat.zone}/summary`,\n  retain: true,\n  payload: {\n    zone: seat.zone,\n    ts: now,\n    total: summary.total,\n    free: summary.free,\n    occupied: summary.occupied,\n    away: summary.away,\n    verify: summary.verify\n  }\n};\n\nreturn [deskMsg, zoneMsg];\n",
+    "x": 780,
+    "y": 300,
+    "wires": [
+      [
+        "7fd7c627cf108398"
+      ],
+      [
+        "a591f13a632cb514"
+      ]
+    ]
+  },
+  {
+    "type": "link out",
+    "mode": "link",
+    "links": [
+      "40631b048da1ad53"
+    ],
+    "wires": [],
+    "id": "7fd7c627cf108398",
+    "z": "566321f1b22b404f",
+    "name": "→ 送往桌面 MQTT",
+    "x": 1060,
+    "y": 270
+  },
+  {
+    "type": "link out",
+    "mode": "link",
+    "links": [
+      "d7cb914f6341f55e"
+    ],
+    "wires": [],
+    "id": "a591f13a632cb514",
+    "z": "566321f1b22b404f",
+    "name": "→ 送往区域汇总 MQTT",
+    "x": 1060,
+    "y": 330
+  },
+  {
+    "type": "function",
+    "outputs": 1,
+    "timeout": 0,
+    "noerr": 0,
+    "initialize": "",
+    "finalize": "",
+    "libs": [],
+    "id": "a36967eb1142c406",
+    "z": "566321f1b22b404f",
+    "name": "fn-render-ws 生成推送消息",
+    "func": "/**\n * 03-render-ws：把座位变化转成发给手机 App 的 WebSocket 实时推送\n *\n * 只推真正需要手机立刻变画面的事件（正式换状态 + 8 秒离座确认开关），\n * 过滤掉纯给桌牌校时用的 DISPLAY 和拒刷闪红 REJECT。\n */\n\nconst event = msg.payload;\nif (!event || !event.seat) return null;\n\nif (event.kind !== \"CHANGE\" && event.kind !== \"CONFIRM\" && event.kind !== \"CONFIRM_EXPIRED\") {\n  return null;\n}\n\nmsg.payload = {\n  type: \"seat\",\n  seat: event.seat,\n  counts: event.counts || null,\n  recentItem: event.recentItem || null,\n  from: event.from,\n  to: event.to,\n  reason: event.reason,\n  serverTime: event.ts,\n  ts: event.ts\n};\n\nreturn msg;\n",
+    "x": 780,
+    "y": 420,
+    "wires": [
+      [
+        "2c305fda6a889714"
+      ]
+    ]
+  },
+  {
+    "type": "link out",
+    "mode": "link",
+    "links": [
+      "3630c8929032868b"
+    ],
+    "wires": [],
+    "id": "2c305fda6a889714",
+    "z": "566321f1b22b404f",
+    "name": "→ 送往 App WS",
+    "x": 1060,
+    "y": 420
+  },
+  {
+    "type": "catch",
+    "scope": null,
+    "uncaught": false,
+    "id": "98cf0e3a9c8ce546",
+    "z": "566321f1b22b404f",
+    "name": "捕获状态引擎异常",
+    "x": 150,
+    "y": 480,
+    "wires": [
+      [
+        "0fb19f3a229e1f31"
+      ]
+    ]
+  },
+  {
+    "type": "link out",
+    "mode": "link",
+    "links": [
+      "c58949e21590199c"
+    ],
+    "wires": [],
+    "id": "0fb19f3a229e1f31",
+    "z": "566321f1b22b404f",
+    "name": "→ 送往统一异常处理",
+    "x": 400,
+    "y": 480
+  },
+  {
+    "id": "2b9f3bdc0a9ae673",
+    "type": "tab",
+    "label": "② REST API + WebSocket",
+    "disabled": false,
+    "info": "App 侧 REST 读写、绑卡、独立调试接口、WebSocket 推送、访问日志与异常处理。"
+  },
+  {
+    "type": "comment",
+    "info": "",
+    "wires": [],
+    "id": "9af17f302d12d995",
+    "z": "2b9f3bdc0a9ae673",
+    "name": "REST 接口入口（正式 + /sim/* 独立调试）",
+    "x": 100,
+    "y": 40
+  },
+  {
+    "type": "http in",
+    "upload": false,
+    "swaggerDoc": "",
+    "id": "3734e1cbc6f70dbd",
+    "z": "2b9f3bdc0a9ae673",
+    "name": "GET /seats",
+    "url": "/seats",
+    "method": "get",
+    "x": 180,
+    "y": 100,
+    "wires": [
+      [
+        "404f7cac5ce997df",
+        "5109f5e6adaa7287"
+      ]
+    ]
+  },
+  {
+    "type": "http in",
+    "upload": false,
+    "swaggerDoc": "",
+    "id": "9f9a087c2397ef3e",
+    "z": "2b9f3bdc0a9ae673",
+    "name": "GET /seats/:id",
+    "url": "/seats/:id",
+    "method": "get",
+    "x": 180,
+    "y": 150,
+    "wires": [
+      [
+        "404f7cac5ce997df",
+        "5109f5e6adaa7287"
+      ]
+    ]
+  },
+  {
+    "type": "http in",
+    "upload": false,
+    "swaggerDoc": "",
+    "id": "e12935baffff3b3a",
+    "z": "2b9f3bdc0a9ae673",
+    "name": "GET /health",
+    "url": "/health",
+    "method": "get",
+    "x": 180,
+    "y": 200,
+    "wires": [
+      [
+        "404f7cac5ce997df",
+        "5109f5e6adaa7287"
+      ]
+    ]
+  },
+  {
+    "type": "http in",
+    "upload": false,
+    "swaggerDoc": "",
+    "id": "00ef8a6334268570",
+    "z": "2b9f3bdc0a9ae673",
+    "name": "GET /cards/me",
+    "url": "/cards/me",
+    "method": "get",
+    "x": 180,
+    "y": 250,
+    "wires": [
+      [
+        "404f7cac5ce997df",
+        "5109f5e6adaa7287"
+      ]
+    ]
+  },
+  {
+    "type": "http in",
+    "upload": false,
+    "swaggerDoc": "",
+    "id": "078cced281c690cf",
+    "z": "2b9f3bdc0a9ae673",
+    "name": "POST /cards/bind",
+    "url": "/cards/bind",
+    "method": "post",
+    "x": 180,
+    "y": 310,
+    "wires": [
+      [
+        "404f7cac5ce997df",
+        "153f353f98480911"
+      ]
+    ]
+  },
+  {
+    "type": "http in",
+    "upload": false,
+    "swaggerDoc": "",
+    "id": "3e07451b76b048bd",
+    "z": "2b9f3bdc0a9ae673",
+    "name": "POST /theme",
+    "url": "/theme",
+    "method": "post",
+    "x": 180,
+    "y": 620,
+    "wires": [
+      [
+        "404f7cac5ce997df",
+        "153f353f98480911"
+      ]
+    ]
+  },
+  {
+    "type": "http in",
+    "upload": false,
+    "swaggerDoc": "",
+    "id": "c7a3d2bbc69c450f",
+    "z": "2b9f3bdc0a9ae673",
+    "name": "POST /seats/:id/away",
+    "url": "/seats/:id/away",
+    "method": "post",
+    "x": 180,
+    "y": 360,
+    "wires": [
+      [
+        "404f7cac5ce997df",
+        "153f353f98480911"
+      ]
+    ]
+  },
+  {
+    "type": "http in",
+    "upload": false,
+    "swaggerDoc": "",
+    "id": "bb99e33362054a81",
+    "z": "2b9f3bdc0a9ae673",
+    "name": "POST /seats/:id/verify",
+    "url": "/seats/:id/verify",
+    "method": "post",
+    "x": 180,
+    "y": 410,
+    "wires": [
+      [
+        "404f7cac5ce997df",
+        "153f353f98480911"
+      ]
+    ]
+  },
+  {
+    "type": "http in",
+    "upload": false,
+    "swaggerDoc": "",
+    "id": "828f1860a894513d",
+    "z": "2b9f3bdc0a9ae673",
+    "name": "POST /seats/:id/release",
+    "url": "/seats/:id/release",
+    "method": "post",
+    "x": 180,
+    "y": 460,
+    "wires": [
+      [
+        "404f7cac5ce997df",
+        "153f353f98480911"
+      ]
+    ]
+  },
+  {
+    "type": "http in",
+    "upload": false,
+    "swaggerDoc": "",
+    "id": "52ba95d726561e6c",
+    "z": "2b9f3bdc0a9ae673",
+    "name": "POST /sim/seats/:id/tap",
+    "url": "/sim/seats/:id/tap",
+    "method": "post",
+    "x": 180,
+    "y": 520,
+    "wires": [
+      [
+        "404f7cac5ce997df",
+        "153f353f98480911"
+      ]
+    ]
+  },
+  {
+    "type": "http in",
+    "upload": false,
+    "swaggerDoc": "",
+    "id": "581823b9a874ad5f",
+    "z": "2b9f3bdc0a9ae673",
+    "name": "POST /sim/reset",
+    "url": "/sim/reset",
+    "method": "post",
+    "x": 180,
+    "y": 570,
+    "wires": [
+      [
+        "404f7cac5ce997df",
+        "153f353f98480911"
+      ]
+    ]
+  },
+  {
+    "type": "function",
+    "outputs": 1,
+    "timeout": 0,
+    "noerr": 0,
+    "initialize": "",
+    "finalize": "",
+    "libs": [],
+    "id": "5109f5e6adaa7287",
+    "z": "2b9f3bdc0a9ae673",
+    "name": "fn-http-read 查询",
+    "func": "/**\n * 04-http-read：专门处理手机的“只查不改”GET 请求\n *\n * 支持 4 个查询地址：\n * - GET /health       查服务器活没活着\n * - GET /cards/me     查我这张校园卡的名字、主题偏好和当前占了哪个座\n * - GET /seats/:id    查某一个座位的实时状态\n * - GET /seats        查全部 12 个座位（也可以加 ?zone=A 只看 A 区）\n */\n\nconst now = Date.now();\nconst store = global.get(\"seattap\");\n\n// ==================== 1. 统一回包与数据过滤工具 ====================\n\nfunction reply(statusCode, payload) {\n  msg.statusCode = statusCode;\n  msg.headers = { \"content-type\": \"application/json; charset=utf-8\" };\n  msg.payload = payload;\n  return msg;\n}\n\nif (!store) {\n  return reply(503, {\n    ok: false,\n    data: null,\n    error: { code: \"NOT_READY\", message: \"服务尚未初始化\" },\n    ts: now\n  });\n}\n\nfunction cleanCardUid(rawUid) {\n  return String(rawUid || \"\").toUpperCase().replace(/[^0-9A-F]/g, \"\");\n}\n\nfunction toPublicSeat(seat) {\n  let publicOwner = null;\n  if (seat.owner) {\n    publicOwner = {\n      userId: seat.owner.userId,\n      name: seat.owner.name,\n      since: seat.owner.since\n    };\n  }\n\n  return {\n    seatId: seat.seatId,\n    zone: seat.zone,\n    isLive: Boolean(seat.isLive),\n    state: seat.state,\n    owner: publicOwner,\n    since: seat.since,\n    updatedAt: seat.updatedAt,\n    awayDeadline: seat.awayDeadline,\n    awayReason: seat.awayReason || null,\n    verifyDeadline: seat.verifyDeadline,\n    releaseConfirmUntil: seat.releaseConfirmUntil || null,\n    lastSeenAt: seat.lastSeenAt,\n    version: seat.version\n  };\n}\n\nfunction countStates(seatList) {\n  const counts = { total: seatList.length, free: 0, occupied: 0, away: 0, verify: 0 };\n  for (const seat of seatList) {\n    if (seat.state === \"AVAILABLE\") counts.free += 1;\n    else if (seat.state === \"OCCUPIED\") counts.occupied += 1;\n    else if (seat.state === \"AWAY\") counts.away += 1;\n    else if (seat.state === \"VERIFY\") counts.verify += 1;\n  }\n  return counts;\n}\n\nconst seats = store.seats;\n\n// ==================== 2. 路由 1：健康检查 GET /health ====================\n\nif (msg.req.path === \"/health\") {\n  return reply(200, {\n    ok: true,\n    data: {\n      status: \"up\",\n      uptimeSec: Math.round((now - store.stats.startedAt) / 1000),\n      seats: Object.keys(seats).length,\n      stats: store.stats,\n      serverTime: now\n    },\n    error: null,\n    ts: now\n  });\n}\n\n// ==================== 3. 路由 2：查当前绑卡用户 GET /cards/me ====================\n\nif (msg.req.path === \"/cards/me\") {\n  const rawUid = (msg.req.headers && msg.req.headers[\"x-card-uid\"]) || \"\";\n  const uid = cleanCardUid(rawUid);\n  if (!uid) {\n    return reply(401, {\n      ok: false,\n      data: null,\n      error: { code: \"CARD_REQUIRED\", message: \"请先绑定校园卡（需提供 X-Card-UID）\" },\n      ts: now\n    });\n  }\n\n  const cardUser = store.cards[uid];\n  if (!cardUser) {\n    return reply(401, {\n      ok: false,\n      data: null,\n      error: { code: \"UNKNOWN_CARD\", message: \"未绑定的校园卡，请先通过 /cards/bind 绑卡\" },\n      ts: now\n    });\n  }\n\n  let ownedSeat = null;\n  for (const s of Object.values(seats)) {\n    if (s.owner && s.owner.uid === uid) {\n      ownedSeat = toPublicSeat(s);\n      break;\n    }\n  }\n\n  return reply(200, {\n    ok: true,\n    data: {\n      user: {\n        userId: cardUser.userId,\n        name: cardUser.name,\n        cardLast4: uid.slice(-4),\n        theme: cardUser.theme === \"light\" ? \"light\" : \"dark\"\n      },\n      seat: ownedSeat,\n      serverTime: now\n    },\n    error: null,\n    ts: now\n  });\n}\n\n// ==================== 4. 路由 3：查单个座位 GET /seats/:id ====================\n\nconst seatId = msg.req.params && msg.req.params.id;\nif (seatId) {\n  const seat = seats[seatId];\n  if (!seat) {\n    return reply(404, {\n      ok: false,\n      data: null,\n      error: { code: \"SEAT_NOT_FOUND\", message: `工位不存在：${seatId}` },\n      ts: now\n    });\n  }\n\n  return reply(200, {\n    ok: true,\n    data: { seat: toPublicSeat(seat), serverTime: now },\n    error: null,\n    ts: now\n  });\n}\n\n// ==================== 5. 路由 4：查全部座位 GET /seats ====================\n\nconst zoneFilter = msg.req.query ? msg.req.query.zone : null;\nconst sortedIds = Object.keys(seats).sort();\nlet seatList = sortedIds.map((id) => seats[id]);\n\nif (zoneFilter) {\n  seatList = seatList.filter((seat) => seat.zone === zoneFilter);\n}\n\nreturn reply(200, {\n  ok: true,\n  data: {\n    zones: store.zones,\n    seats: seatList.map(toPublicSeat),\n    counts: countStates(seatList),\n    recent: store.recent || [],\n    config: {\n      awayDefaultMin: store.config.awayDefaultMin,\n      awayMaxMin: store.config.awayMaxMin,\n      verifyGraceSec: store.config.verifyGraceSec,\n      releaseConfirmSec: store.config.releaseConfirmSec,\n      debugEnabled: Boolean(store.config.debugEnabled)\n    },\n    serverTime: now\n  },\n  error: null,\n  ts: now\n});\n",
+    "x": 490,
+    "y": 170,
+    "wires": [
+      [
+        "057241748786d945"
+      ]
+    ]
+  },
+  {
+    "type": "function",
+    "outputs": 2,
+    "timeout": 0,
+    "noerr": 0,
+    "initialize": "",
+    "finalize": "",
+    "libs": [],
+    "id": "153f353f98480911",
+    "z": "2b9f3bdc0a9ae673",
+    "name": "fn-http-action 组装动作",
+    "func": "/**\n * 05-http-action：把手机发来的 POST 操作请求翻译成 01-apply 能看懂的指令\n *\n * 出口 1：校验通过 -> 送去 01-apply 执行\n * 出口 2：路径不对或座位不存在 -> 直接给手机报错，不打扰核心大脑\n */\n\nconst now = Date.now();\nconst path = msg.req.path || \"\";\nconst seatId = msg.req.params ? msg.req.params.id : null;\n\nlet body = {};\nif (msg.payload && typeof msg.payload === \"object\" && !Array.isArray(msg.payload)) {\n  body = msg.payload;\n}\n\nfunction failEarly(statusCode, code, message) {\n  msg.statusCode = statusCode;\n  msg.headers = { \"content-type\": \"application/json; charset=utf-8\" };\n  msg.payload = { ok: false, data: null, error: { code, message }, ts: now };\n  return [null, msg];\n}\n\nconst store = global.get(\"seattap\");\nif (!store) {\n  return failEarly(503, \"NOT_READY\", \"服务尚未初始化\");\n}\n\nfunction cleanCardUid(rawUid) {\n  return String(rawUid || \"\").toUpperCase().replace(/[^0-9A-F]/g, \"\");\n}\n\n// ==================== 1. 检查调试开关并按网址分配动作 ====================\n\nconst isDebugRoute = path.startsWith(\"/sim/\");\nif (isDebugRoute && !store.config.debugEnabled) {\n  return failEarly(404, \"DEBUG_DISABLED\", \"调试接口已关闭\");\n}\n\nlet type = null;\nif (path === \"/cards/bind\") {\n  type = \"CARD_BIND\";\n} else if (path === \"/theme\") {\n  type = \"SET_THEME\";\n} else if (path === \"/sim/reset\") {\n  type = \"RESET\";\n} else if (path.startsWith(\"/sim/seats/\") && path.endsWith(\"/tap\")) {\n  type = \"TAP\";\n} else if (path.endsWith(\"/away\")) {\n  type = \"AWAY\";\n} else if (path.endsWith(\"/verify\")) {\n  type = \"VERIFY\";\n} else if (path.endsWith(\"/release\")) {\n  type = \"RELEASE\";\n}\n\nif (!type) {\n  return failEarly(404, \"UNKNOWN_ENDPOINT\", `未知接口：${path}`);\n}\n\n// ==================== 2. 提前检查座位号并提取卡号 ====================\n\nif (type === \"AWAY\" || type === \"VERIFY\" || type === \"RELEASE\" || type === \"TAP\") {\n  if (!seatId || !store.seats[seatId]) {\n    return failEarly(404, \"SEAT_NOT_FOUND\", `工位不存在：${seatId}`);\n  }\n}\n\nconst headerUid = (msg.req.headers && msg.req.headers[\"x-card-uid\"]) || \"\";\nconst rawUid = body.cardUid || headerUid || \"\";\nconst uid = cleanCardUid(rawUid);\n\nmsg.action = {\n  type,\n  seatId,\n  minutes: body.minutes,\n  reason: body.reason,\n  name: body.name,\n  theme: body.theme,\n  uid\n};\n\nreturn [msg, null];\n",
+    "x": 490,
+    "y": 420,
+    "wires": [
+      [
+        "1a1c5b3c1c646ac3"
+      ],
+      [
+        "057241748786d945"
+      ]
+    ]
+  },
+  {
+    "type": "link out",
+    "mode": "link",
+    "links": [
+      "7388864d97915f70"
+    ],
+    "wires": [],
+    "id": "1a1c5b3c1c646ac3",
+    "z": "2b9f3bdc0a9ae673",
+    "name": "→ 送往状态机",
+    "x": 740,
+    "y": 380
+  },
+  {
+    "type": "link in",
+    "links": [
+      "7e479276688dcf93"
+    ],
+    "id": "3365708fbbf63287",
+    "z": "2b9f3bdc0a9ae673",
+    "name": "← 接收状态机回包",
+    "x": 490,
+    "y": 560,
+    "wires": [
+      [
+        "1bafb336ca76e510"
+      ]
+    ]
+  },
+  {
+    "id": "1bafb336ca76e510",
+    "type": "switch",
+    "z": "2b9f3bdc0a9ae673",
+    "name": "是否 HTTP 请求(msg.res)",
+    "property": "res",
+    "propertyType": "msg",
+    "rules": [
+      {
+        "t": "nnull"
+      },
+      {
+        "t": "null"
+      }
+    ],
+    "checkall": "false",
+    "repair": false,
+    "outputs": 2,
+    "x": 720,
+    "y": 560,
+    "wires": [
+      [
+        "057241748786d945"
+      ],
+      []
+    ]
+  },
+  {
+    "type": "http response",
+    "statusCode": "",
+    "headers": {},
+    "wires": [],
+    "id": "057241748786d945",
+    "z": "2b9f3bdc0a9ae673",
+    "name": "返回 JSON",
+    "x": 980,
+    "y": 560
+  },
+  {
+    "type": "function",
+    "outputs": 1,
+    "timeout": 0,
+    "noerr": 0,
+    "initialize": "",
+    "finalize": "",
+    "libs": [],
+    "id": "404f7cac5ce997df",
+    "z": "2b9f3bdc0a9ae673",
+    "name": "fn-access-log 脱敏日志",
+    "func": "/**\n * 08-access-log：把每次手机 HTTP 访问记到日志文件里\n *\n * 为了保护隐私，如果请求里带了校园卡号 cardUid，只保留最后 4 位（前面用 *** 遮住）。\n */\n\nconst req = msg.req || {};\n\nlet safeBody = \"\";\nif (msg.payload && typeof msg.payload === \"object\" && !Array.isArray(msg.payload)) {\n  const copy = { ...msg.payload };\n  if (copy.cardUid) {\n    const cleaned = String(copy.cardUid).toUpperCase().replace(/[^0-9A-F]/g, \"\");\n    copy.cardUid = cleaned ? `***${cleaned.slice(-4)}` : \"***\";\n  }\n  safeBody = JSON.stringify(copy);\n} else if (msg.payload !== undefined && msg.payload !== \"\") {\n  safeBody = String(msg.payload).slice(0, 120);\n}\n\nconst ip = (req.headers && req.headers[\"x-forwarded-for\"]) || req.ip || \"-\";\nconst fields = [\n  new Date().toISOString(),\n  req.method || \"-\",\n  req.originalUrl || req.url || \"-\",\n  `ip=${ip}`\n];\nif (safeBody) fields.push(`body=${safeBody}`);\n\nmsg.filename = env.get(\"SEATTAP_LOG\") || \"seattap-access.log\";\nmsg.payload = fields.join(\" | \");\n\nreturn msg;\n",
+    "x": 490,
+    "y": 670,
+    "wires": [
+      [
+        "7902ad9aad4c9ed2"
+      ]
+    ]
+  },
+  {
+    "id": "7902ad9aad4c9ed2",
+    "type": "file",
+    "z": "2b9f3bdc0a9ae673",
+    "name": "写访问日志(msg.filename)",
+    "filename": "filename",
+    "filenameType": "msg",
+    "appendNewline": true,
+    "createDir": true,
+    "overwriteFile": "false",
+    "encoding": "none",
+    "x": 760,
+    "y": 670,
+    "wires": []
+  },
+  {
+    "type": "catch",
+    "scope": null,
+    "uncaught": false,
+    "id": "aebcb54b16c568a7",
+    "z": "2b9f3bdc0a9ae673",
+    "name": "捕获 API 层异常",
+    "x": 180,
+    "y": 740,
+    "wires": [
+      [
+        "3863e27cab5647f8"
+      ]
+    ]
+  },
+  {
+    "type": "link in",
+    "links": [
+      "0fb19f3a229e1f31",
+      "70629beb0c2d8fe0"
+    ],
+    "id": "c58949e21590199c",
+    "z": "2b9f3bdc0a9ae673",
+    "name": "← 接收其它 Tab 异常",
+    "x": 180,
+    "y": 790,
+    "wires": [
+      [
+        "3863e27cab5647f8"
+      ]
+    ]
+  },
+  {
+    "type": "function",
+    "outputs": 1,
+    "timeout": 0,
+    "noerr": 0,
+    "initialize": "",
+    "finalize": "",
+    "libs": [],
+    "id": "3863e27cab5647f8",
+    "z": "2b9f3bdc0a9ae673",
+    "name": "fn-error 回 500",
+    "func": "/**\n * 09-error：服务端出错时的最后一道安全网\n *\n * 任何节点如果意外抛错，都在这里记一笔日志，并给手机返回一个规范的 500 JSON，防止请求一直卡住。\n */\n\nconst err = msg.error || {};\nconst message = err.message || String(err) || \"未知错误\";\n\nnode.error(`流程异常：${message}`, msg);\n\nif (!msg.res || msg.res.headersSent) return null;\n\nmsg.statusCode = 500;\nmsg.headers = { \"content-type\": \"application/json; charset=utf-8\" };\nmsg.payload = {\n  ok: false,\n  data: null,\n  error: { code: \"INTERNAL_ERROR\", message },\n  ts: Date.now()\n};\n\nreturn msg;\n",
+    "x": 470,
+    "y": 760,
+    "wires": [
+      [
+        "057241748786d945"
+      ]
+    ]
+  },
+  {
+    "type": "comment",
+    "info": "",
+    "wires": [],
+    "id": "a50937fbd35ab158",
+    "z": "2b9f3bdc0a9ae673",
+    "name": "WebSocket 实时推送（/ws/seats）",
+    "x": 100,
+    "y": 860
+  },
+  {
+    "id": "ee3293592b2e1935",
+    "type": "websocket-listener",
+    "path": "/ws/seats",
+    "wholemsg": "false"
+  },
+  {
+    "type": "websocket in",
+    "client": "",
+    "id": "6855a0ce18117650",
+    "z": "2b9f3bdc0a9ae673",
+    "name": "App 上行 hello/ping",
+    "server": "ee3293592b2e1935",
+    "x": 190,
+    "y": 930,
+    "wires": [
+      [
+        "48dbd89f3d24a412"
+      ]
+    ]
+  },
+  {
+    "type": "function",
+    "outputs": 1,
+    "timeout": 0,
+    "noerr": 0,
+    "initialize": "",
+    "finalize": "",
+    "libs": [],
+    "id": "48dbd89f3d24a412",
+    "z": "2b9f3bdc0a9ae673",
+    "name": "fn-ws-in 回快照/pong",
+    "func": "/**\n * 06-ws-in：处理手机通过 WebSocket 发来的打招呼（hello）和心跳（ping）\n *\n * 手机刚连上实时通道时会发一个 hello，这里立刻把全部 12 个座位的最新情况打包回给它。\n */\n\nconst store = global.get(\"seattap\");\nif (!store) return null;\n\nconst now = Date.now();\n\n// ==================== 1. 解析消息与公开数据过滤 ====================\n\nfunction parseMessage(raw) {\n  let data = raw;\n  if (typeof data === \"string\") {\n    try {\n      data = JSON.parse(data);\n    } catch {\n      return {};\n    }\n  }\n  return data && typeof data === \"object\" ? data : {};\n}\n\nfunction toPublicSeat(seat) {\n  let publicOwner = null;\n  if (seat.owner) {\n    publicOwner = {\n      userId: seat.owner.userId,\n      name: seat.owner.name,\n      since: seat.owner.since\n    };\n  }\n\n  return {\n    seatId: seat.seatId,\n    zone: seat.zone,\n    isLive: Boolean(seat.isLive),\n    state: seat.state,\n    owner: publicOwner,\n    since: seat.since,\n    updatedAt: seat.updatedAt,\n    awayDeadline: seat.awayDeadline,\n    awayReason: seat.awayReason || null,\n    verifyDeadline: seat.verifyDeadline,\n    releaseConfirmUntil: seat.releaseConfirmUntil || null,\n    lastSeenAt: seat.lastSeenAt,\n    version: seat.version\n  };\n}\n\nfunction countStates(seatList) {\n  const counts = { total: seatList.length, free: 0, occupied: 0, away: 0, verify: 0 };\n  for (const seat of seatList) {\n    if (seat.state === \"AVAILABLE\") counts.free += 1;\n    else if (seat.state === \"OCCUPIED\") counts.occupied += 1;\n    else if (seat.state === \"AWAY\") counts.away += 1;\n    else if (seat.state === \"VERIFY\") counts.verify += 1;\n  }\n  return counts;\n}\n\n// ==================== 2. 回复 ping 或下发全量座位快照 ====================\n\nconst payload = parseMessage(msg.payload);\nconst type = payload.type || \"hello\";\n\nif (type === \"ping\") {\n  msg.payload = { type: \"pong\", serverTime: now, ts: now };\n  return msg;\n}\n\nconst sortedIds = Object.keys(store.seats).sort();\nconst seatList = sortedIds.map((id) => store.seats[id]);\n\nmsg.payload = {\n  type: \"snapshot\",\n  zones: store.zones,\n  seats: seatList.map(toPublicSeat),\n  counts: countStates(seatList),\n  recent: store.recent || [],\n  config: {\n    awayDefaultMin: store.config.awayDefaultMin,\n    awayMaxMin: store.config.awayMaxMin,\n    verifyGraceSec: store.config.verifyGraceSec,\n    releaseConfirmSec: store.config.releaseConfirmSec,\n    debugEnabled: Boolean(store.config.debugEnabled)\n  },\n  serverTime: now,\n  ts: now\n};\n\nreturn msg;\n",
+    "x": 470,
+    "y": 930,
+    "wires": [
+      [
+        "35dff04ea1a41489"
+      ]
+    ]
+  },
+  {
+    "type": "link in",
+    "links": [
+      "2c305fda6a889714"
+    ],
+    "id": "3630c8929032868b",
+    "z": "2b9f3bdc0a9ae673",
+    "name": "← 接收状态变化推送",
+    "x": 470,
+    "y": 990,
+    "wires": [
+      [
+        "35dff04ea1a41489"
+      ]
+    ]
+  },
+  {
+    "type": "websocket out",
+    "client": "",
+    "wires": [],
+    "id": "35dff04ea1a41489",
+    "z": "2b9f3bdc0a9ae673",
+    "name": "推给 App",
+    "server": "ee3293592b2e1935",
+    "x": 740,
+    "y": 950
+  },
+  {
+    "id": "9791137dacbae08c",
+    "type": "tab",
+    "label": "③ MQTT 桥（设备侧）",
+    "disabled": false,
+    "info": "设备端全部走 MQTT：上行 seattap/desk/+/event，下行 seattap/desk/+/state。"
+  },
+  {
+    "id": "ffaf532c407eb5a8",
+    "type": "mqtt-broker",
+    "name": "Mosquitto 127.0.0.1:1883",
+    "broker": "127.0.0.1",
+    "port": "1883",
+    "clientid": "seattap-server",
+    "autoConnect": true,
+    "usetls": false,
+    "protocolVersion": "4",
+    "keepalive": "60",
+    "cleansession": true,
+    "autoUnsubscribe": true,
+    "birthTopic": "",
+    "birthQos": "0",
+    "birthRetain": false,
+    "birthPayload": "",
+    "closeTopic": "",
+    "closeQos": "0",
+    "closeRetain": false,
+    "closePayload": "",
+    "willTopic": "",
+    "willQos": "0",
+    "willRetain": false,
+    "willPayload": ""
+  },
+  {
+    "type": "comment",
+    "info": "",
+    "wires": [],
+    "id": "92f846963b10a621",
+    "z": "9791137dacbae08c",
+    "name": "设备 → 服务器（刷卡 / 心跳 / 上电）",
+    "x": 100,
+    "y": 60
+  },
+  {
+    "type": "mqtt in",
+    "qos": "1",
+    "datatype": "json",
+    "nl": false,
+    "rap": false,
+    "rh": 0,
+    "inputs": 0,
+    "id": "7db4b03d7fbf51ba",
+    "z": "9791137dacbae08c",
+    "name": "订阅 seattap/desk/+/event",
+    "topic": "seattap/desk/+/event",
+    "broker": "ffaf532c407eb5a8",
+    "x": 230,
+    "y": 120,
+    "wires": [
+      [
+        "6612274c0fecd997"
+      ]
+    ]
+  },
+  {
+    "type": "function",
+    "outputs": 1,
+    "timeout": 0,
+    "noerr": 0,
+    "initialize": "",
+    "finalize": "",
+    "libs": [],
+    "id": "6612274c0fecd997",
+    "z": "9791137dacbae08c",
+    "name": "fn-mqtt-action 转动作",
+    "func": "/**\n * 07-mqtt-action：把桌牌 ESP32 发来的 MQTT 消息翻译成 01-apply 能看懂的指令\n *\n * 只收 seattap/desk/<seatId>/event 这一种消息：\n * - tap       刷了一张校园卡\n * - heartbeat 每 30 秒报一次平安\n * - boot      刚开机或刚重连，请求立刻补发当前画面\n */\n\n// ==================== 1. 检查主题格式并拆出座位号 ====================\n\nconst parts = String(msg.topic || \"\").split(\"/\");\nconst isDeskEvent = parts.length === 4\n  && parts[0] === \"seattap\"\n  && parts[1] === \"desk\"\n  && parts[2] !== \"\"\n  && parts[3] === \"event\";\n\nif (!isDeskEvent) return null;\nconst seatId = parts[2];\n\n// ==================== 2. 解析内容并包装成标准动作 ====================\n\nlet payload = msg.payload;\nif (typeof payload === \"string\") {\n  try {\n    payload = JSON.parse(payload);\n  } catch {\n    payload = { type: payload };\n  }\n}\nif (!payload || typeof payload !== \"object\") return null;\n\nconst eventType = String(payload.type || \"\").toLowerCase();\nlet actionType = null;\nlet isBoot = false;\nif (eventType === \"tap\") {\n  actionType = \"TAP\";\n} else if (eventType === \"heartbeat\") {\n  actionType = \"HEARTBEAT\";\n} else if (eventType === \"boot\") {\n  actionType = \"HEARTBEAT\";\n  isBoot = true;\n}\n\nif (!actionType) {\n  node.warn(`未知的设备消息类型：${eventType} @ ${seatId}`);\n  return null;\n}\n\nconst uid = String(payload.uid || \"\").toUpperCase().replace(/[^0-9A-F]/g, \"\");\n\nmsg.action = {\n  type: actionType,\n  seatId,\n  uid,\n  boot: isBoot\n};\n\nreturn msg;\n",
+    "x": 520,
+    "y": 120,
+    "wires": [
+      [
+        "f90887cf64bce2fe"
+      ]
+    ]
+  },
+  {
+    "type": "link out",
+    "mode": "link",
+    "links": [
+      "7388864d97915f70"
+    ],
+    "wires": [],
+    "id": "f90887cf64bce2fe",
+    "z": "9791137dacbae08c",
+    "name": "→ 送往状态机",
+    "x": 760,
+    "y": 120
+  },
+  {
+    "type": "comment",
+    "info": "",
+    "wires": [],
+    "id": "97fad35c4bebc431",
+    "z": "9791137dacbae08c",
+    "name": "服务器 → 桌面屏（状态下发）",
+    "x": 100,
+    "y": 210
+  },
+  {
+    "type": "link in",
+    "links": [
+      "7fd7c627cf108398"
+    ],
+    "id": "40631b048da1ad53",
+    "z": "9791137dacbae08c",
+    "name": "← 接收桌面显示消息",
+    "x": 190,
+    "y": 270,
+    "wires": [
+      [
+        "784b8f3c888ded4e"
+      ]
+    ]
+  },
+  {
+    "type": "mqtt out",
+    "topic": "",
+    "qos": "1",
+    "retain": "",
+    "respTopic": "",
+    "contentType": "",
+    "userProps": "",
+    "correl": "",
+    "expiry": "",
+    "wires": [],
+    "id": "784b8f3c888ded4e",
+    "z": "9791137dacbae08c",
+    "name": "下发桌面状态",
+    "broker": "ffaf532c407eb5a8",
+    "x": 460,
+    "y": 270
+  },
+  {
+    "type": "link in",
+    "links": [
+      "a591f13a632cb514"
+    ],
+    "id": "d7cb914f6341f55e",
+    "z": "9791137dacbae08c",
+    "name": "← 接收区域汇总消息",
+    "x": 190,
+    "y": 340,
+    "wires": [
+      [
+        "c783fbaa71d2de9a"
+      ]
+    ]
+  },
+  {
+    "type": "mqtt out",
+    "topic": "",
+    "qos": "0",
+    "retain": "",
+    "respTopic": "",
+    "contentType": "",
+    "userProps": "",
+    "correl": "",
+    "expiry": "",
+    "wires": [],
+    "id": "c783fbaa71d2de9a",
+    "z": "9791137dacbae08c",
+    "name": "下发区域汇总",
+    "broker": "ffaf532c407eb5a8",
+    "x": 460,
+    "y": 340
+  },
+  {
+    "type": "catch",
+    "scope": null,
+    "uncaught": false,
+    "id": "e746961201e301fb",
+    "z": "9791137dacbae08c",
+    "name": "捕获 MQTT 桥异常",
+    "x": 190,
+    "y": 430,
+    "wires": [
+      [
+        "70629beb0c2d8fe0"
+      ]
+    ]
+  },
+  {
+    "type": "link out",
+    "mode": "link",
+    "links": [
+      "c58949e21590199c"
+    ],
+    "wires": [],
+    "id": "70629beb0c2d8fe0",
+    "z": "9791137dacbae08c",
+    "name": "→ 送往统一异常处理",
+    "x": 440,
+    "y": 430
+  },
+  {
+    "id": "a74312dbe84c6bf6",
+    "type": "tab",
+    "label": "④ 模拟桌面（联调用，可删）",
+    "disabled": false,
+    "info": "无硬件时模拟刷卡/上电并查看桌面屏字符输出。"
+  },
+  {
+    "type": "comment",
+    "info": "",
+    "wires": [],
+    "id": "ce48bcfca2b519ef",
+    "z": "a74312dbe84c6bf6",
+    "name": "模拟读卡器上报",
+    "x": 100,
+    "y": 40
+  },
+  {
+    "type": "inject",
+    "repeat": "",
+    "crontab": "",
+    "once": false,
+    "onceDelay": 0.1,
+    "topic": "",
+    "props": [
+      {
+        "p": "payload",
+        "pt": "msg",
+        "v": "{\"seatId\":\"A-01\",\"uid\":\"04A1B2C3\"}",
+        "vt": "json"
+      }
+    ],
+    "id": "fe7bd7eab92fa85a",
+    "z": "a74312dbe84c6bf6",
+    "name": "Jinshan 刷 A-01",
+    "x": 170,
+    "y": 110,
+    "wires": [
+      [
+        "f174370ad08b1ff6"
+      ]
+    ]
+  },
+  {
+    "type": "inject",
+    "repeat": "",
+    "crontab": "",
+    "once": false,
+    "onceDelay": 0.1,
+    "topic": "",
+    "props": [
+      {
+        "p": "payload",
+        "pt": "msg",
+        "v": "{\"seatId\":\"A-01\",\"uid\":\"04D4E5F6\"}",
+        "vt": "json"
+      }
+    ],
+    "id": "c2e4854e4c8ae483",
+    "z": "a74312dbe84c6bf6",
+    "name": "Haoyang 刷 A-01（测冲突）",
+    "x": 190,
+    "y": 165,
+    "wires": [
+      [
+        "f174370ad08b1ff6"
+      ]
+    ]
+  },
+  {
+    "type": "inject",
+    "repeat": "",
+    "crontab": "",
+    "once": false,
+    "onceDelay": 0.1,
+    "topic": "",
+    "props": [
+      {
+        "p": "payload",
+        "pt": "msg",
+        "v": "{\"seatId\":\"A-02\",\"uid\":\"04D4E5F6\"}",
+        "vt": "json"
+      }
+    ],
+    "id": "beb68b6d91244068",
+    "z": "a74312dbe84c6bf6",
+    "name": "Haoyang 刷 A-02",
+    "x": 180,
+    "y": 220,
+    "wires": [
+      [
+        "f174370ad08b1ff6"
+      ]
+    ]
+  },
+  {
+    "type": "inject",
+    "repeat": "",
+    "crontab": "",
+    "once": false,
+    "onceDelay": 0.1,
+    "topic": "",
+    "props": [
+      {
+        "p": "payload",
+        "pt": "msg",
+        "v": "{\"seatId\":\"A-01\",\"uid\":\"DEADBEEF\"}",
+        "vt": "json"
+      }
+    ],
+    "id": "cf0bb8973720df55",
+    "z": "a74312dbe84c6bf6",
+    "name": "未绑定陌生卡刷 A-01",
+    "x": 180,
+    "y": 275,
+    "wires": [
+      [
+        "f174370ad08b1ff6"
+      ]
+    ]
+  },
+  {
+    "type": "inject",
+    "repeat": "",
+    "crontab": "",
+    "once": false,
+    "onceDelay": 0.1,
+    "topic": "",
+    "props": [
+      {
+        "p": "payload",
+        "pt": "msg",
+        "v": "{\"seatId\":\"A-01\",\"type\":\"boot\"}",
+        "vt": "json"
+      }
+    ],
+    "id": "00140bf30af15177",
+    "z": "a74312dbe84c6bf6",
+    "name": "A-01 上电 boot",
+    "x": 170,
+    "y": 330,
+    "wires": [
+      [
+        "f174370ad08b1ff6"
+      ]
+    ]
+  },
+  {
+    "type": "function",
+    "outputs": 1,
+    "timeout": 0,
+    "noerr": 0,
+    "initialize": "",
+    "finalize": "",
+    "libs": [],
+    "id": "f174370ad08b1ff6",
+    "z": "a74312dbe84c6bf6",
+    "name": "fn-sim-tap 组装设备消息",
+    "func": "/**\n * 11-sim-tap：Node-RED 第 4 页里的“假装刷卡”小按钮\n *\n * 点一下就能替 ESP32 发出一条刷卡 / 心跳 / 上电消息，方便没带硬件时做演示。\n */\n\nconst input = msg.payload || {};\nconst seatId = input.seatId || \"A-01\";\n\nmsg.topic = `seattap/desk/${seatId}/event`;\n\nif (input.type === \"heartbeat\" || input.type === \"boot\") {\n  msg.payload = { type: input.type };\n} else {\n  msg.payload = { type: \"tap\", uid: input.uid || \"04A1B2C3\" };\n}\n\nreturn msg;\n",
+    "x": 490,
+    "y": 210,
+    "wires": [
+      [
+        "92d0a981bfa87afa"
+      ]
+    ]
+  },
+  {
+    "type": "mqtt out",
+    "topic": "",
+    "qos": "1",
+    "retain": "false",
+    "respTopic": "",
+    "contentType": "",
+    "userProps": "",
+    "correl": "",
+    "expiry": "",
+    "wires": [],
+    "id": "92d0a981bfa87afa",
+    "z": "a74312dbe84c6bf6",
+    "name": "冒充 ESP32 上报",
+    "broker": "ffaf532c407eb5a8",
+    "x": 740,
+    "y": 210
+  },
+  {
+    "type": "comment",
+    "info": "",
+    "wires": [],
+    "id": "1c3f2b69b60936c4",
+    "z": "a74312dbe84c6bf6",
+    "name": "模拟桌面 TFT 屏显示",
+    "x": 100,
+    "y": 410
+  },
+  {
+    "type": "mqtt in",
+    "qos": "1",
+    "datatype": "json",
+    "nl": false,
+    "rap": false,
+    "rh": 0,
+    "inputs": 0,
+    "id": "b67b71d63a329db5",
+    "z": "a74312dbe84c6bf6",
+    "name": "订阅 seattap/desk/+/state",
+    "topic": "seattap/desk/+/state",
+    "broker": "ffaf532c407eb5a8",
+    "x": 240,
+    "y": 480,
+    "wires": [
+      [
+        "02bb971bf64227f7"
+      ]
+    ]
+  },
+  {
+    "type": "function",
+    "outputs": 1,
+    "timeout": 0,
+    "noerr": 0,
+    "initialize": "",
+    "finalize": "",
+    "libs": [],
+    "id": "02bb971bf64227f7",
+    "z": "a74312dbe84c6bf6",
+    "name": "fn-screen 画屏",
+    "func": "/**\n * 10-screen：Node-RED 第 4 页里的小字符画模拟器\n *\n * 没插真机桌牌时，在 Node-RED 调试栏里也能直观看到服务端给桌牌发了什么字和颜色。\n */\n\nconst data = msg.payload;\nif (!data || !data.seatId) return null;\n\nfunction formatMmss(sec) {\n  const safeSec = Math.max(0, Math.floor(sec));\n  const minutes = Math.floor(safeSec / 60);\n  const seconds = safeSec % 60;\n  return `${String(minutes).padStart(2, \"0\")}:${String(seconds).padStart(2, \"0\")}`;\n}\n\nfunction fitWidth(text, width) {\n  return String(text).padEnd(width).slice(0, width);\n}\n\nconst timer = data.remainingSec ? formatMmss(data.remainingSec) : \"--:--\";\nlet tag = \"\";\nif (data.flash) tag = \"  FLASH!\";\nelse if (data.confirmRelease) tag = \" CONFIRM\";\n\nmsg.payload = [\n  \"┌──────────────────────────┐\",\n  `│ ${fitWidth(data.seatId, 8)} ${fitWidth(data.color, 9)} │`,\n  \"├──────────────────────────┤\",\n  `│ ${fitWidth(data.line1, 24)} │`,\n  `│ ${fitWidth(data.line2, 24)} │`,\n  \"├──────────────────────────┤\",\n  `│ v${data.version}  ${timer}${fitWidth(tag, 10)} │`,\n  \"└──────────────────────────┘\"\n].join(\"\\n\");\n\nreturn msg;\n",
+    "x": 540,
+    "y": 480,
+    "wires": [
+      [
+        "c3a28aacd81d2e35"
+      ]
+    ]
+  },
+  {
+    "type": "debug",
+    "active": true,
+    "tosidebar": true,
+    "console": false,
+    "tostatus": false,
+    "complete": "payload",
+    "targetType": "msg",
+    "statusVal": "",
+    "statusType": "auto",
+    "wires": [],
+    "id": "c3a28aacd81d2e35",
+    "z": "a74312dbe84c6bf6",
+    "name": "桌面屏内容",
+    "x": 780,
+    "y": 480
+  }
+]

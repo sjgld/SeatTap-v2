@@ -1,0 +1,22 @@
+# Sensitive local credentials (never commit)
+firmware/include/secrets.h
+
+# Build outputs & dependencies
+firmware/.pio/
+app/node_modules/
+app/.expo/
+server/node_modules/
+server/.nodered/
+
+# Runtime logs & OS junk
+server/seattap-access.log
+*.log
+.DS_Store
+Thumbs.db
+
+# Old local UI draft scripts (keep gen_aa_fonts.py and screen_preview.html)
+firmware/tools/braun_preview.html
+firmware/tools/render_braun_proposal.py
+firmware/tools/render_minimal_preview.py
+firmware/tools/render_preview.py
+firmware/tools/fonts/

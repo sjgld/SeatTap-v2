@@ -1,0 +1,11 @@
+{
+  "name": "seattap-server-v2",
+  "version": "2.0.0",
+  "private": true,
+  "description": "SeatTap v2 standard Node-RED 4.1.15 backend (3 zones x 4 seats, NFC card binding, double-tap release confirmation, HTTP/WS/MQTT)",
+  "scripts": {
+    "build": "node tools/build-flows.mjs",
+    "test": "node tools/unit-test.mjs",
+    "smoke": "node tools/smoke-test.mjs"
+  }
+}
