@@ -170,12 +170,12 @@ const IDS = {
 
 function buildCoreTab() {
   return [
-    makeTab(TABS.core, "① 状态引擎 CORE", "唯一状态机 fn-apply（3区12座 + 绑卡 + 二次刷卡防误触离座）、fn-boot 及渲染节点。"),
-    makeComment({ id: makeId("c-core"), z: TABS.core, name: "启动初始化（Deploy 后自动执行一次）", x: 100, y: 40 }),
+    makeTab(TABS.core, "1 · Core State Engine", "Single-writer fn-apply state machine (3 zones, 12 seats, card binding, 8s double-tap anti-mistap), fn-boot, and desk/WS renderers."),
+    makeComment({ id: makeId("c-core"), z: TABS.core, name: "Boot initialization (runs once on Deploy)", x: 220, y: 40 }),
     makeInject({
       id: IDS.injectBoot,
       z: TABS.core,
-      name: "启动初始化",
+      name: "Boot Init",
       once: true,
       onceDelay: 0.3,
       props: [{ p: "payload" }],
@@ -188,17 +188,17 @@ function buildCoreTab() {
     makeFunc({
       id: IDS.fnBoot,
       z: TABS.core,
-      name: "fn-boot 初始化",
+      name: "fn-boot (init 12 seats)",
       func: readFunctionFile("00-boot.js"),
       x: 420,
       y: 100,
       wires: [[IDS.fnRenderDesk]]
     }),
-    makeComment({ id: makeId("c-tick"), z: TABS.core, name: "每秒定时 + HTTP/MQTT 动作 → fn-apply 状态机", x: 100, y: 180 }),
+    makeComment({ id: makeId("c-tick"), z: TABS.core, name: "1s Tick + HTTP/MQTT Actions -> fn-apply State Machine", x: 240, y: 180 }),
     makeInject({
       id: IDS.injectTick,
       z: TABS.core,
-      name: "每秒 tick",
+      name: "1s Tick",
       repeat: "1",
       props: [{ p: "action", pt: "msg", v: '{"type":"TICK"}', vt: "json" }],
       x: 140,
@@ -208,7 +208,7 @@ function buildCoreTab() {
     makeInject({
       id: IDS.injectReset,
       z: TABS.core,
-      name: "重置全部工位",
+      name: "Reset All Seats",
       props: [{ p: "action", pt: "msg", v: '{"type":"RESET"}', vt: "json" }],
       x: 140,
       y: 310,
@@ -217,7 +217,7 @@ function buildCoreTab() {
     makeLinkIn({
       id: IDS.linkInAction,
       z: TABS.core,
-      name: "← 接收 HTTP / MQTT 动作",
+      name: "<- HTTP / MQTT Actions",
       links: [IDS.linkOutHttpAction, IDS.linkOutMqttAction],
       x: 160,
       y: 380,
@@ -226,7 +226,7 @@ function buildCoreTab() {
     makeFunc({
       id: IDS.fnApply,
       z: TABS.core,
-      name: "fn-apply 状态机",
+      name: "fn-apply (state engine)",
       func: readFunctionFile("01-apply.js"),
       outputs: 2,
       x: 440,
@@ -236,16 +236,16 @@ function buildCoreTab() {
     makeLinkOut({
       id: IDS.linkOutHttpRes,
       z: TABS.core,
-      name: "→ 送往 HTTP 响应",
+      name: "-> HTTP Response",
       links: [IDS.linkInHttpRes],
       x: 740,
       y: 210
     }),
-    makeComment({ id: makeId("c-render"), z: TABS.core, name: "状态事件 → 桌面 MQTT / App WebSocket", x: 700, y: 140 }),
+    makeComment({ id: makeId("c-render"), z: TABS.core, name: "State Events -> Desk MQTT / App WebSocket", x: 700, y: 140 }),
     makeFunc({
       id: IDS.fnRenderDesk,
       z: TABS.core,
-      name: "fn-render-desk 生成显示消息",
+      name: "fn-render-desk (MQTT payload)",
       func: readFunctionFile("02-render-desk.js"),
       outputs: 2,
       x: 780,
@@ -255,7 +255,7 @@ function buildCoreTab() {
     makeLinkOut({
       id: IDS.linkOutDeskMqtt,
       z: TABS.core,
-      name: "→ 送往桌面 MQTT",
+      name: "-> Desk MQTT",
       links: [IDS.linkInDeskMqtt],
       x: 1060,
       y: 270
@@ -263,7 +263,7 @@ function buildCoreTab() {
     makeLinkOut({
       id: IDS.linkOutZoneMqtt,
       z: TABS.core,
-      name: "→ 送往区域汇总 MQTT",
+      name: "-> Zone Summary MQTT",
       links: [IDS.linkInZoneMqtt],
       x: 1060,
       y: 330
@@ -271,7 +271,7 @@ function buildCoreTab() {
     makeFunc({
       id: IDS.fnRenderWs,
       z: TABS.core,
-      name: "fn-render-ws 生成推送消息",
+      name: "fn-render-ws (WS push)",
       func: readFunctionFile("03-render-ws.js"),
       x: 780,
       y: 420,
@@ -280,7 +280,7 @@ function buildCoreTab() {
     makeLinkOut({
       id: IDS.linkOutWsPush,
       z: TABS.core,
-      name: "→ 送往 App WS",
+      name: "-> App WebSocket",
       links: [IDS.linkInWsPush],
       x: 1060,
       y: 420
@@ -288,7 +288,7 @@ function buildCoreTab() {
     makeCatch({
       id: IDS.catchCore,
       z: TABS.core,
-      name: "捕获状态引擎异常",
+      name: "Catch Core Errors",
       x: 150,
       y: 480,
       wires: [[IDS.linkOutErrCore]]
@@ -296,7 +296,7 @@ function buildCoreTab() {
     makeLinkOut({
       id: IDS.linkOutErrCore,
       z: TABS.core,
-      name: "→ 送往统一异常处理",
+      name: "-> Error Handler",
       links: [IDS.linkInErr],
       x: 400,
       y: 480
@@ -331,11 +331,11 @@ function buildApiTab() {
   }));
 
   return [
-    makeTab(TABS.api, "② REST API + WebSocket", "App 侧 REST 读写、绑卡、独立调试接口、WebSocket 推送、访问日志与异常处理。"),
+    makeTab(TABS.api, "2 · REST API + WebSocket", "App-side REST endpoints, card binding, isolated /sim/* debug endpoints, WebSocket push, sanitized access log, and error handling."),
     makeComment({
       id: makeId("c-api"),
       z: TABS.api,
-      name: "REST 接口入口（正式 + /sim/* 独立调试）",
+      name: "REST API Entrypoints (Production + Isolated /sim/* Debug)",
       x: 100,
       y: 40
     }),
@@ -343,7 +343,7 @@ function buildApiTab() {
     makeFunc({
       id: IDS.fnHttpRead,
       z: TABS.api,
-      name: "fn-http-read 查询",
+      name: "fn-http-read (query)",
       func: readFunctionFile("04-http-read.js"),
       x: 490,
       y: 170,
@@ -352,7 +352,7 @@ function buildApiTab() {
     makeFunc({
       id: IDS.fnHttpAction,
       z: TABS.api,
-      name: "fn-http-action 组装动作",
+      name: "fn-http-action (build action)",
       func: readFunctionFile("05-http-action.js"),
       outputs: 2,
       x: 490,
@@ -362,7 +362,7 @@ function buildApiTab() {
     makeLinkOut({
       id: IDS.linkOutHttpAction,
       z: TABS.api,
-      name: "→ 送往状态机",
+      name: "-> State Engine",
       links: [IDS.linkInAction],
       x: 740,
       y: 380
@@ -370,7 +370,7 @@ function buildApiTab() {
     makeLinkIn({
       id: IDS.linkInHttpRes,
       z: TABS.api,
-      name: "← 接收状态机回包",
+      name: "<- Engine Reply",
       links: [IDS.linkOutHttpRes],
       x: 490,
       y: 560,
@@ -380,7 +380,7 @@ function buildApiTab() {
       id: IDS.switchIsHttp,
       type: "switch",
       z: TABS.api,
-      name: "是否 HTTP 请求(msg.res)",
+      name: "Is HTTP Request (msg.res)?",
       property: "res",
       propertyType: "msg",
       rules: [{ t: "nnull" }, { t: "null" }],
@@ -391,11 +391,11 @@ function buildApiTab() {
       y: 560,
       wires: [[IDS.httpResponse], []]
     },
-    makeHttpRes({ id: IDS.httpResponse, z: TABS.api, name: "返回 JSON", x: 980, y: 560 }),
+    makeHttpRes({ id: IDS.httpResponse, z: TABS.api, name: "Send JSON", x: 980, y: 560 }),
     makeFunc({
       id: IDS.fnAccessLog,
       z: TABS.api,
-      name: "fn-access-log 脱敏日志",
+      name: "fn-access-log (sanitized)",
       func: readFunctionFile("08-access-log.js"),
       x: 490,
       y: 670,
@@ -405,7 +405,7 @@ function buildApiTab() {
       id: IDS.fileAccessLog,
       type: "file",
       z: TABS.api,
-      name: "写访问日志(msg.filename)",
+      name: "Append Access Log",
       filename: "filename",
       filenameType: "msg",
       appendNewline: true,
@@ -419,7 +419,7 @@ function buildApiTab() {
     makeCatch({
       id: IDS.catchApi,
       z: TABS.api,
-      name: "捕获 API 层异常",
+      name: "Catch API Errors",
       x: 180,
       y: 740,
       wires: [[IDS.fnError]]
@@ -427,7 +427,7 @@ function buildApiTab() {
     makeLinkIn({
       id: IDS.linkInErr,
       z: TABS.api,
-      name: "← 接收其它 Tab 异常",
+      name: "<- Other Tab Errors",
       links: [IDS.linkOutErrCore, IDS.linkOutErrMqtt],
       x: 180,
       y: 790,
@@ -436,18 +436,18 @@ function buildApiTab() {
     makeFunc({
       id: IDS.fnError,
       z: TABS.api,
-      name: "fn-error 回 500",
+      name: "fn-error (HTTP 500)",
       func: readFunctionFile("09-error.js"),
       x: 470,
       y: 760,
       wires: [[IDS.httpResponse]]
     }),
-    makeComment({ id: makeId("c-ws"), z: TABS.api, name: "WebSocket 实时推送（/ws/seats）", x: 100, y: 860 }),
+    makeComment({ id: makeId("c-ws"), z: TABS.api, name: "WebSocket Live Push (/ws/seats)", x: 100, y: 860 }),
     { id: IDS.wsListener, type: "websocket-listener", path: "/ws/seats", wholemsg: "false" },
     makeWsIn({
       id: IDS.wsIn,
       z: TABS.api,
-      name: "App 上行 hello/ping",
+      name: "WS In (hello / ping)",
       server: IDS.wsListener,
       x: 190,
       y: 930,
@@ -456,7 +456,7 @@ function buildApiTab() {
     makeFunc({
       id: IDS.fnWsIn,
       z: TABS.api,
-      name: "fn-ws-in 回快照/pong",
+      name: "fn-ws-in (snapshot / pong)",
       func: readFunctionFile("06-ws-in.js"),
       x: 470,
       y: 930,
@@ -465,19 +465,19 @@ function buildApiTab() {
     makeLinkIn({
       id: IDS.linkInWsPush,
       z: TABS.api,
-      name: "← 接收状态变化推送",
+      name: "<- Seat State Push",
       links: [IDS.linkOutWsPush],
       x: 470,
       y: 990,
       wires: [[IDS.wsOut]]
     }),
-    makeWsOut({ id: IDS.wsOut, z: TABS.api, name: "推给 App", server: IDS.wsListener, x: 740, y: 950 })
+    makeWsOut({ id: IDS.wsOut, z: TABS.api, name: "Push to App", server: IDS.wsListener, x: 740, y: 950 })
   ];
 }
 
 function buildMqttTab() {
   return [
-    makeTab(TABS.mqtt, "③ MQTT 桥（设备侧）", "设备端全部走 MQTT：上行 seattap/desk/+/event，下行 seattap/desk/+/state。"),
+    makeTab(TABS.mqtt, "3 · MQTT Bridge (Desk)", "Desk devices communicate exclusively via MQTT: uplink seattap/desk/+/event, downlink seattap/desk/+/state."),
     {
       id: IDS.mqttBroker,
       type: "mqtt-broker",
@@ -504,11 +504,11 @@ function buildMqttTab() {
       willRetain: false,
       willPayload: ""
     },
-    makeComment({ id: makeId("c-mqtt"), z: TABS.mqtt, name: "设备 → 服务器（刷卡 / 心跳 / 上电）", x: 100, y: 60 }),
+    makeComment({ id: makeId("c-mqtt"), z: TABS.mqtt, name: "Desk -> Server (tap / heartbeat / boot)", x: 210, y: 60 }),
     makeMqttIn({
       id: IDS.mqttInDesk,
       z: TABS.mqtt,
-      name: "订阅 seattap/desk/+/event",
+      name: "Sub seattap/desk/+/event",
       topic: "seattap/desk/+/event",
       broker: IDS.mqttBroker,
       x: 230,
@@ -518,7 +518,7 @@ function buildMqttTab() {
     makeFunc({
       id: IDS.fnMqttAction,
       z: TABS.mqtt,
-      name: "fn-mqtt-action 转动作",
+      name: "fn-mqtt-action (parse event)",
       func: readFunctionFile("07-mqtt-action.js"),
       x: 520,
       y: 120,
@@ -527,36 +527,36 @@ function buildMqttTab() {
     makeLinkOut({
       id: IDS.linkOutMqttAction,
       z: TABS.mqtt,
-      name: "→ 送往状态机",
+      name: "-> State Engine",
       links: [IDS.linkInAction],
       x: 760,
       y: 120
     }),
-    makeComment({ id: makeId("c-mqtt-out"), z: TABS.mqtt, name: "服务器 → 桌面屏（状态下发）", x: 100, y: 210 }),
+    makeComment({ id: makeId("c-mqtt-out"), z: TABS.mqtt, name: "Server -> Desk TFT/LED (state downlink)", x: 210, y: 210 }),
     makeLinkIn({
       id: IDS.linkInDeskMqtt,
       z: TABS.mqtt,
-      name: "← 接收桌面显示消息",
+      name: "<- Desk Display Payload",
       links: [IDS.linkOutDeskMqtt],
       x: 190,
       y: 270,
       wires: [[IDS.mqttOutDesk]]
     }),
-    makeMqttOut({ id: IDS.mqttOutDesk, z: TABS.mqtt, name: "下发桌面状态", qos: "1", broker: IDS.mqttBroker, x: 460, y: 270 }),
+    makeMqttOut({ id: IDS.mqttOutDesk, z: TABS.mqtt, name: "Pub Desk State (QoS 1)", qos: "1", broker: IDS.mqttBroker, x: 460, y: 270 }),
     makeLinkIn({
       id: IDS.linkInZoneMqtt,
       z: TABS.mqtt,
-      name: "← 接收区域汇总消息",
+      name: "<- Zone Summary Payload",
       links: [IDS.linkOutZoneMqtt],
       x: 190,
       y: 340,
       wires: [[IDS.mqttOutZone]]
     }),
-    makeMqttOut({ id: IDS.mqttOutZone, z: TABS.mqtt, name: "下发区域汇总", qos: "0", broker: IDS.mqttBroker, x: 460, y: 340 }),
+    makeMqttOut({ id: IDS.mqttOutZone, z: TABS.mqtt, name: "Pub Zone Summary", qos: "0", broker: IDS.mqttBroker, x: 460, y: 340 }),
     makeCatch({
       id: IDS.catchMqtt,
       z: TABS.mqtt,
-      name: "捕获 MQTT 桥异常",
+      name: "Catch MQTT Errors",
       x: 190,
       y: 430,
       wires: [[IDS.linkOutErrMqtt]]
@@ -564,7 +564,7 @@ function buildMqttTab() {
     makeLinkOut({
       id: IDS.linkOutErrMqtt,
       z: TABS.mqtt,
-      name: "→ 送往统一异常处理",
+      name: "-> Error Handler",
       links: [IDS.linkInErr],
       x: 440,
       y: 430
@@ -574,11 +574,11 @@ function buildMqttTab() {
 
 function buildSimTab() {
   const buttons = [
-    { id: IDS.simTapJinshan, name: "Jinshan 刷 A-01", json: '{"seatId":"A-01","uid":"04A1B2C3"}', x: 170, y: 110 },
-    { id: IDS.simTapConflict, name: "Haoyang 刷 A-01（测冲突）", json: '{"seatId":"A-01","uid":"04D4E5F6"}', x: 190, y: 165 },
-    { id: IDS.simTapHaoyang, name: "Haoyang 刷 A-02", json: '{"seatId":"A-02","uid":"04D4E5F6"}', x: 180, y: 220 },
-    { id: IDS.simTapUnknown, name: "未绑定陌生卡刷 A-01", json: '{"seatId":"A-01","uid":"DEADBEEF"}', x: 180, y: 275 },
-    { id: IDS.simHeartbeat, name: "A-01 上电 boot", json: '{"seatId":"A-01","type":"boot"}', x: 170, y: 330 }
+    { id: IDS.simTapJinshan, name: "Tap A-01 (Jinshan)", json: '{"seatId":"A-01","uid":"04A1B2C3"}', x: 170, y: 110 },
+    { id: IDS.simTapConflict, name: "Tap A-01 (Haoyang conflict)", json: '{"seatId":"A-01","uid":"04D4E5F6"}', x: 190, y: 165 },
+    { id: IDS.simTapHaoyang, name: "Tap A-02 (Haoyang)", json: '{"seatId":"A-02","uid":"04D4E5F6"}', x: 180, y: 220 },
+    { id: IDS.simTapUnknown, name: "Tap A-01 (Unknown card)", json: '{"seatId":"A-01","uid":"DEADBEEF"}', x: 180, y: 275 },
+    { id: IDS.simHeartbeat, name: "A-01 Power-On Boot", json: '{"seatId":"A-01","type":"boot"}', x: 170, y: 330 }
   ];
 
   const injectNodes = buttons.map((btn) => makeInject({
@@ -592,13 +592,13 @@ function buildSimTab() {
   }));
 
   return [
-    makeTab(TABS.sim, "④ 模拟桌面（联调用，可删）", "无硬件时模拟刷卡/上电并查看桌面屏字符输出。"),
-    makeComment({ id: makeId("c-sim"), z: TABS.sim, name: "模拟读卡器上报", x: 100, y: 40 }),
+    makeTab(TABS.sim, "4 · Simulated Desk (Demo)", "Emulate card taps/boot without hardware and preview desk TFT frame output."),
+    makeComment({ id: makeId("c-sim"), z: TABS.sim, name: "Simulated RFID Card Reader Uplink", x: 100, y: 40 }),
     ...injectNodes,
     makeFunc({
       id: IDS.fnSimTap,
       z: TABS.sim,
-      name: "fn-sim-tap 组装设备消息",
+      name: "fn-sim-tap (build event)",
       func: readFunctionFile("11-sim-tap.js"),
       x: 490,
       y: 210,
@@ -607,18 +607,18 @@ function buildSimTab() {
     makeMqttOut({
       id: IDS.simMqttOut,
       z: TABS.sim,
-      name: "冒充 ESP32 上报",
+      name: "Emulated ESP32 Uplink",
       qos: "1",
       retain: "false",
       broker: IDS.mqttBroker,
       x: 740,
       y: 210
     }),
-    makeComment({ id: makeId("c-sim-view"), z: TABS.sim, name: "模拟桌面 TFT 屏显示", x: 100, y: 410 }),
+    makeComment({ id: makeId("c-sim-view"), z: TABS.sim, name: "Simulated Desk TFT Display Preview", x: 100, y: 410 }),
     makeMqttIn({
       id: IDS.simMqttIn,
       z: TABS.sim,
-      name: "订阅 seattap/desk/+/state",
+      name: "Sub seattap/desk/+/state",
       topic: "seattap/desk/+/state",
       broker: IDS.mqttBroker,
       x: 240,
@@ -628,13 +628,13 @@ function buildSimTab() {
     makeFunc({
       id: IDS.fnScreen,
       z: TABS.sim,
-      name: "fn-screen 画屏",
+      name: "fn-screen (render frame)",
       func: readFunctionFile("10-screen.js"),
       x: 540,
       y: 480,
       wires: [[IDS.simDebug]]
     }),
-    makeDebug({ id: IDS.simDebug, z: TABS.sim, name: "桌面屏内容", x: 780, y: 480 })
+    makeDebug({ id: IDS.simDebug, z: TABS.sim, name: "Desk TFT Frame", x: 780, y: 480 })
   ];
 }
 
